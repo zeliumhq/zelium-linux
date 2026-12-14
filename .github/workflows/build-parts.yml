@@ -1,0 +1,234 @@
+name: Build (chained jobs)
+
+# A build split into jobs that each compile for up to 5 hours and hand the build tree to the next
+# one as an artifact, so it fits the 6-hour limit of GitHub-hosted jobs. A runner fast enough to
+# finish in one part skips the rest. Adapted from helium-linux's build-steps.yml.
+
+defaults:
+  run:
+    shell: bash
+
+on:
+  workflow_call:
+    inputs:
+      arch:
+        required: true
+        type: string
+      runs-on:
+        description: "A runner label, or a JSON array of labels"
+        required: true
+        type: string
+      zelium-ref:
+        required: false
+        type: string
+        default: ""
+      pgo:
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      ZELIUM_REPO_TOKEN:
+        required: false
+      GPG_PRIVATE_KEY:
+        required: false
+      GPG_PASSPHRASE:
+        required: false
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  ARCH: ${{ inputs.arch }}
+
+jobs:
+  prep:
+    name: Prepare the tree
+    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: 360
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v4
+
+      - name: Check out zelium
+        uses: ./.github/actions/sources
+        with:
+          token: ${{ secrets.ZELIUM_REPO_TOKEN }}
+          zelium-ref: ${{ inputs.zelium-ref }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and cache Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./docker
+          file: ./docker/build.Dockerfile
+          tags: zelium-builder:trixie-slim
+          outputs: type=docker,dest=/tmp/zelium-builder.tar
+          cache-from: type=gha
+          cache-to: type=gha,mode=max,ignore-error=true
+
+      - name: Upload Docker image
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-image-${{ inputs.arch }}
+          path: /tmp/zelium-builder.tar
+          retention-days: 1
+
+      - name: Prepare build tree
+        uses: ./.github/actions/build
+        with:
+          step: prepare
+          pgo: ${{ inputs.pgo }}
+
+  build_part_01:
+    name: Build, part 1
+    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: 360
+    needs: prep
+    outputs:
+      status: ${{ steps.build.outputs.status }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build
+        id: build
+
+  build_part_02:
+    name: Build, part 2
+    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: 360
+    if: needs.build_part_01.outputs.status == 'running'
+    needs: build_part_01
+    outputs:
+      status: ${{ steps.build.outputs.status }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build
+        id: build
+
+  build_part_03:
+    name: Build, part 3
+    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: 360
+    if: needs.build_part_02.outputs.status == 'running'
+    needs: build_part_02
+    outputs:
+      status: ${{ steps.build.outputs.status }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build
+        id: build
+
+  build_part_04:
+    name: Build, part 4
+    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: 360
+    if: needs.build_part_03.outputs.status == 'running'
+    needs: build_part_03
+    outputs:
+      status: ${{ steps.build.outputs.status }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build
+        id: build
+
+  build_part_05:
+    name: Build, part 5
+    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: 360
+    if: needs.build_part_04.outputs.status == 'running'
+    needs: build_part_04
+    outputs:
+      status: ${{ steps.build.outputs.status }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build
+        id: build
+
+  build_part_06:
+    name: Build, part 6
+    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: 360
+    if: needs.build_part_05.outputs.status == 'running'
+    needs: build_part_05
+    outputs:
+      status: ${{ steps.build.outputs.status }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build
+        id: build
+
+  build_part_07:
+    name: Build, part 7
+    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: 360
+    if: needs.build_part_06.outputs.status == 'running'
+    needs: build_part_06
+    outputs:
+      status: ${{ steps.build.outputs.status }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build
+        id: build
+
+  build_part_08:
+    name: Build, part 8
+    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: 360
+    if: needs.build_part_07.outputs.status == 'running'
+    needs: build_part_07
+    outputs:
+      status: ${{ steps.build.outputs.status }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build
+        id: build
+
+  build_part_09:
+    name: Build, part 9
+    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: 360
+    if: needs.build_part_08.outputs.status == 'running'
+    needs: build_part_08
+    outputs:
+      status: ${{ steps.build.outputs.status }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build
+        id: build
+
+  build_part_10:
+    name: Build, part 10
+    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: 360
+    if: needs.build_part_09.outputs.status == 'running'
+    needs: build_part_09
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build
+        id: build
+        with: { final: true }
+
+  package:
+    name: Package
+    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    timeout-minutes: 120
+    if: ${{ !cancelled() && !failure()
+            && contains(fromJSON('["success", "skipped"]'),
+                        needs.build_part_10.result) }}
+    needs: build_part_10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/package
+        with:
+          gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          gpg-passphrase: ${{ secrets.GPG_PASSPHRASE }}
+
+      # Only once packaging worked: until then "Re-run failed jobs" can package the tree again.
+      - name: Delete the build tree and builder image artifacts
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash ./.github/scripts/delete-artifacts.sh "build-cache-${ARCH}" "docker-image-${ARCH}"

@@ -1,0 +1,110 @@
+name: Package zelium
+description: >-
+  Packages the built tree as an AppImage, a .tar.xz and a .deb, signs them when a GPG key is
+  given, and uploads them as artifacts
+
+inputs:
+  from-cache:
+    description: "If 'true', take the build tree from the build-cache artifact (chained builds)"
+    required: false
+    default: "true"
+  gpg-private-key:
+    description: "ASCII-armored GPG private key; without it nothing is signed"
+    required: false
+    default: ""
+  gpg-passphrase:
+    description: "Passphrase of the GPG key, if it has one"
+    required: false
+    default: ""
+
+outputs:
+  version:
+    description: "zelium's version, as in the file names"
+    value: ${{ steps.info.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - uses: docker/setup-buildx-action@v3
+
+    - name: Download build cache
+      if: ${{ inputs.from-cache == 'true' }}
+      uses: actions/download-artifact@v4
+      with:
+        name: build-cache-${{ env.ARCH }}
+        path: .github/cache/
+
+    - name: Import build cache
+      if: ${{ inputs.from-cache == 'true' }}
+      shell: bash
+      run: bash ./.github/scripts/import-cache.sh
+
+    - name: Package with Docker
+      shell: bash
+      env:
+        GPG_PRIVATE_KEY: ${{ inputs.gpg-private-key }}
+        GPG_PASSPHRASE: ${{ inputs.gpg-passphrase }}
+        MAKE_DEB: 1
+      run: |
+        if [ -z "$GPG_PRIVATE_KEY" ]; then
+          echo "::notice title=Unsigned build::GPG_PRIVATE_KEY is not set, so the AppImage and the tarball are not signed"
+        fi
+        bash ./package/docker-package.sh
+
+    - name: Read release info
+      id: info
+      shell: bash
+      run: |
+        . build/release.env
+        {
+          echo "version=${ZELIUM_VERSION}"
+          echo "package-version=${ZELIUM_PACKAGE_VERSION}"
+        } >> "$GITHUB_OUTPUT"
+        cp build/release.env "build/release/zelium-${ZELIUM_VERSION}-${ARCH}.env"
+        ls -la build/release
+
+    - name: Upload AppImage artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: zelium-${{ steps.info.outputs.version }}-${{ env.ARCH }}-AppImage
+        path: build/release/zelium-${{ steps.info.outputs.version }}-${{ env.ARCH }}.AppImage*
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 14
+
+    - name: Upload tar.xz artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: zelium-${{ steps.info.outputs.version }}-${{ env.ARCH }}-linux
+        path: |
+          build/release/zelium-${{ steps.info.outputs.version }}-${{ env.ARCH }}_linux.tar.xz
+          build/release/zelium-${{ steps.info.outputs.version }}-${{ env.ARCH }}_linux.tar.xz.asc
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 14
+
+    - name: Upload .deb artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: zelium-${{ steps.info.outputs.version }}-${{ env.ARCH }}-deb
+        path: build/release/zelium-bin_*.deb
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 14
+
+    - name: Upload symbols artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: zelium-${{ steps.info.outputs.version }}-${{ env.ARCH }}-symbols
+        path: build/release/zelium-${{ steps.info.outputs.version }}-${{ env.ARCH }}_symbols.zip
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 14
+
+    - name: Upload release info
+      uses: actions/upload-artifact@v4
+      with:
+        name: zelium-release-info-${{ env.ARCH }}
+        path: build/release/zelium-${{ steps.info.outputs.version }}-${{ env.ARCH }}.env
+        if-no-files-found: error
+        retention-days: 14

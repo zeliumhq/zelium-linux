@@ -1,0 +1,99 @@
+name: Build Linux release
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "Architectures to build (arm64 is cross-compiled on x86_64)"
+        type: choice
+        options: [x86_64, arm64, both]
+        default: x86_64
+      runner:
+        description: >-
+          runs-on of the build jobs: a label, or a JSON array of labels.
+          Empty: the ZELIUM_RUNNER repository variable, else ubuntu-latest
+        type: string
+        default: ""
+      mode:
+        description: >-
+          parts: chained jobs of up to 6 h each, for GitHub-hosted runners.
+          single: one long job, for self-hosted runners only.
+          default: the ZELIUM_BUILD_MODE repository variable, else parts
+        type: choice
+        options: [default, parts, single]
+        default: default
+      zelium-ref:
+        description: "Build this branch, tag or commit of zeliumhq/zelium instead of the pinned one (no release then)"
+        type: string
+        default: ""
+      pgo:
+        description: "Use Helium's PGO profile (x86_64)"
+        type: boolean
+        default: true
+      do-release:
+        description: "Create a GitHub release when the build succeeds"
+        type: boolean
+        default: false
+      prerelease:
+        description: "Mark the release as a pre-release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  # to delete the run's build-cache artifacts once they're used
+  actions: write
+
+jobs:
+  parts:
+    name: Build ${{ matrix.arch }} (chained jobs)
+    if: (inputs.mode != 'default' && inputs.mode || vars.ZELIUM_BUILD_MODE || 'parts') == 'parts'
+    strategy:
+      matrix:
+        arch: ${{ fromJSON(inputs.arch == 'both' && '["x86_64","arm64"]' || format('["{0}"]', inputs.arch)) }}
+      max-parallel: 2
+      fail-fast: true
+    uses: ./.github/workflows/build-parts.yml
+    secrets: inherit
+    with:
+      arch: ${{ matrix.arch }}
+      runs-on: ${{ inputs.runner || vars.ZELIUM_RUNNER || 'ubuntu-latest' }}
+      zelium-ref: ${{ inputs.zelium-ref }}
+      pgo: ${{ inputs.pgo }}
+
+  single:
+    name: Build ${{ matrix.arch }} (one job)
+    if: (inputs.mode != 'default' && inputs.mode || vars.ZELIUM_BUILD_MODE || 'parts') == 'single'
+    strategy:
+      matrix:
+        arch: ${{ fromJSON(inputs.arch == 'both' && '["x86_64","arm64"]' || format('["{0}"]', inputs.arch)) }}
+      max-parallel: 1
+      fail-fast: true
+    uses: ./.github/workflows/build-single.yml
+    secrets: inherit
+    with:
+      arch: ${{ matrix.arch }}
+      runs-on: ${{ inputs.runner || vars.ZELIUM_RUNNER || 'ubuntu-latest' }}
+      zelium-ref: ${{ inputs.zelium-ref }}
+      pgo: ${{ inputs.pgo }}
+
+  release:
+    name: Create release
+    needs: [parts, single]
+    if: >-
+      always() && inputs.do-release && inputs.zelium-ref == ''
+      && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+      && contains(needs.*.result, 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: ./.github/actions/release
+        with:
+          token: ${{ github.token }}
+          prerelease: ${{ inputs.prerelease }}

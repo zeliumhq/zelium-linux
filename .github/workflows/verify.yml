@@ -1,0 +1,92 @@
+name: Verify sources
+
+# Prepares the tree without compiling it: Chromium's tarball, Helium's patches, zelium's patches
+# (with --fuzz=0) and files, the domain substitution, the translations and gn gen. Catches a zelium
+# or Helium update that no longer applies in about half an hour, instead of in the first part of
+# a day-long build.
+
+on:
+  pull_request:
+    paths:
+      - zelium
+      - flags.zelium.gn
+      - revision.txt
+      - scripts/**
+      - docker/build.Dockerfile
+      - .github/actions/sources/**
+      - .github/scripts/build.sh
+      - .github/scripts/fetch-sources.sh
+      - .github/workflows/verify.yml
+  workflow_dispatch:
+    inputs:
+      zelium-ref:
+        description: "A branch, tag or commit of zeliumhq/zelium to check instead of the pinned one"
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      ref:
+        description: "The ref of this repository to check"
+        required: true
+        type: string
+      zelium-ref:
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  ARCH: x86_64
+
+jobs:
+  prepare:
+    name: Patches apply, gn gen works
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    concurrency:
+      group: verify-${{ inputs.ref || github.head_ref || github.ref }}
+      cancel-in-progress: true
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || '' }}
+
+      - name: Check out zelium
+        uses: ./.github/actions/sources
+        with:
+          token: ${{ secrets.ZELIUM_REPO_TOKEN }}
+          zelium-ref: ${{ inputs.zelium-ref || '' }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and cache Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./docker
+          file: ./docker/build.Dockerfile
+          tags: zelium-builder:trixie-slim
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max,ignore-error=true
+
+      - name: Free up runner space
+        run: bash ./.github/scripts/cleanup.sh
+
+      - name: Prepare the tree
+        env:
+          _ci_step: prepare
+          _with_pgo: false
+          _use_existing_image: true
+          _runner_environment: ${{ runner.environment }}
+        run: bash ./scripts/docker-build.sh
+
+      - name: Show the GN args and release info
+        run: cat build/src/out/Default/args.gn build/release.env

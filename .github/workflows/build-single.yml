@@ -1,0 +1,103 @@
+name: Build (one job)
+
+# The whole build in one job: prepare, compile and package without handing the tree between jobs.
+# Only for self-hosted runners: GitHub-hosted jobs stop after 6 hours, which a Chromium build
+# doesn't fit in (use build-parts.yml there). The runner has to be x86_64 Linux with Docker,
+# about 150 GB of free disk and 32 GB of memory or more.
+
+defaults:
+  run:
+    shell: bash
+
+on:
+  workflow_call:
+    inputs:
+      arch:
+        required: true
+        type: string
+      runs-on:
+        description: "A runner label, or a JSON array of labels"
+        required: true
+        type: string
+      zelium-ref:
+        required: false
+        type: string
+        default: ""
+      pgo:
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      ZELIUM_REPO_TOKEN:
+        required: false
+      GPG_PRIVATE_KEY:
+        required: false
+      GPG_PASSPHRASE:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  ARCH: ${{ inputs.arch }}
+
+jobs:
+  build:
+    name: Build and package
+    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    # 3 days; self-hosted jobs may run up to 5.
+    timeout-minutes: 4320
+    steps:
+      - name: Warn about GitHub-hosted runners
+        if: runner.environment == 'github-hosted'
+        run: |
+          echo "::warning::single-job builds are meant for self-hosted runners; this GitHub-hosted job stops after 6 hours"
+
+      - name: Clone repository
+        uses: actions/checkout@v4
+
+      - name: Check out zelium
+        uses: ./.github/actions/sources
+        with:
+          token: ${{ secrets.ZELIUM_REPO_TOKEN }}
+          zelium-ref: ${{ inputs.zelium-ref }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and cache Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./docker
+          file: ./docker/build.Dockerfile
+          tags: zelium-builder:trixie-slim
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max,ignore-error=true
+
+      - name: Free up runner space
+        if: runner.environment == 'github-hosted'
+        run: bash ./.github/scripts/cleanup.sh
+
+      - name: Run sccache-cache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Prepare and build
+        env:
+          _ci_step: all
+          _with_pgo: ${{ inputs.pgo }}
+          _use_existing_image: true
+          _runner_environment: ${{ runner.environment }}
+        run: bash ./scripts/docker-build.sh
+
+      - name: Package
+        uses: ./.github/actions/package
+        with:
+          from-cache: "false"
+          gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          gpg-passphrase: ${{ secrets.GPG_PASSPHRASE }}
+
+      # A self-hosted runner keeps its workspace: don't leave tens of GB behind.
+      - name: Remove the build tree
+        if: always() && runner.environment == 'self-hosted'
+        run: rm -rf build .github/cache

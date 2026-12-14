@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!-- A template: package/mkdeb.sh fills in the version and date of the release. -->
+<component type="desktop-application">
+  <id>io.github.zeliumhq.zelium</id>
+  <launchable type="desktop-id">zelium.desktop</launchable>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>Zelium</name>
+  <summary>A native, sidebar-first web browser</summary>
+  <description>
+    <p>
+      Zelium brings Zen's and Arc's way of browsing to Helium, built in Chromium's own native
+      interface.
+    </p>
+    <ul>
+      <li>Compact layout: the address field, navigation and the app menu sit at the top of the
+        sidebar, and the page takes the window's full height</li>
+      <li>Workspaces, each with its own tabs</li>
+      <li>Essentials: a grid of tiles for the web apps you keep open</li>
+      <li>Tree tabs</li>
+      <li>Powerbar: the address field in a panel over the page</li>
+      <li>Helium's privacy defaults and uBlock Origin built in</li>
+    </ul>
+  </description>
+  <url type="homepage">https://github.com/zeliumhq/zelium</url>
+  <url type="bugtracker">https://github.com/zeliumhq/zelium/issues</url>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="@VERSION@" date="@DATE@" />
+  </releases>
+  <developer id="io.github.zeliumhq">
+    <name>The Zelium Authors</name>
+  </developer>
+  <keywords>
+    <keyword>browser</keyword>
+    <keyword>web</keyword>
+    <keyword>internet</keyword>
+    <keyword>sidebar</keyword>
+  </keywords>
+  <categories>
+    <category>Network</category>
+    <category>WebBrowser</category>
+  </categories>
+</component>

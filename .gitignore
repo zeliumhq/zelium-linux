@@ -1,0 +1,10 @@
+/build/
+/.github/cache/
+*.tar
+*.tar.xz
+*.tar.zst
+*.AppImage
+*.AppImage.zsync
+*.deb
+*.log
+__pycache__/

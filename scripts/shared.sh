@@ -1,0 +1,287 @@
+# shellcheck shell=bash
+# Build functions shared by the local and CI scripts. Source it, don't run it.
+#
+# Adapted from helium-linux's scripts/shared.sh. A release tree is prepared in this order:
+#   1. Chromium's source tarball and Helium's extra downloads
+#   2. Helium: pruned binaries, its patch series with its chromium/ files, its resources (icons)
+#      and its version numbers in chrome/VERSION
+#   3. zelium: its patches/series, strictly (patch --fuzz=0), and its chromium/ files, the way
+#      zelium's scripts/remote.sh applies them to its development builds
+#   4. Helium's domain substitution and translations
+#   5. GN args: Helium's flags.gn, helium-linux's flags.linux.gn, then flags.zelium.gn
+#
+# zelium's patches are written against Chromium's text, so they go in before the domain
+# substitution rewrites it. Helium's name substitution (utils/name_substitution.py) is left out on
+# purpose: zelium's branding.patch renames the browser where grit writes its strings out, and the
+# substitution would also turn chrome:// in strings into helium://, a scheme zelium replaced with
+# zelium:// (see zelium's docs/product-name.md and docs/url-scheme.md).
+
+# Each step stamps the tree when it is done, so a failed step must not reach its stamp: the
+# commands end in `|| return`, since `set -e` does not reach into a function that is called as
+# part of a condition (`step || ...`, `if step`).
+
+if [ -z "${BASH_VERSION:-}" ]; then
+    echo "shared.sh needs bash" >&2
+    return 1 2>/dev/null || exit 1
+fi
+
+__zelium_shared_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+
+# Helium's tools import their own modules; keep __pycache__ out of the submodules.
+export PYTHONDONTWRITEBYTECODE=1
+
+repo_root() {
+    cd "${__zelium_shared_dir}/.." >/dev/null 2>&1 && pwd
+}
+
+setup_arch() {
+    case "${ARCH:-x86_64}" in
+        x86_64|x64|amd64) _build_arch=x64 ;;
+        arm64|aarch64) _build_arch=arm64 ;;
+        *) echo "unsupported ARCH: ${ARCH}" >&2; return 1 ;;
+    esac
+}
+
+setup_paths() {
+    _root_dir="$(repo_root)"
+    _zelium_dir="${_root_dir}/zelium"
+    _platform_dir="${_zelium_dir}/helium-linux"
+    _main_repo="${_platform_dir}/helium-chromium"
+    _build_dir="${_root_dir}/build"
+    _dl_cache="${_build_dir}/download_cache"
+    _src_dir="${_build_dir}/src"
+    _out_dir="${_src_dir}/out/Default"
+    _release_info="${_build_dir}/release.env"
+    _pgo_profile="chrome/build/pgo_profiles/helium.profdata"
+
+    mkdir -p "${_dl_cache}"
+}
+
+setup_environment() {
+    setup_paths
+    setup_arch
+}
+
+# The submodules are only needed to prepare the tree, not to build or package it.
+check_sources() {
+    local path
+    for path in "${_zelium_dir}/patches/series" \
+                "${_zelium_dir}/scripts/sync_patches.py" \
+                "${_zelium_dir}/scripts/check_patches.py" \
+                "${_platform_dir}/downloads.ini" \
+                "${_platform_dir}/flags.linux.gn" \
+                "${_main_repo}/utils/patches.py"; do
+        if [ ! -e "$path" ]; then
+            echo "missing $path; run: git submodule update --init --recursive" >&2
+            return 1
+        fi
+    done
+}
+
+fetch_sources() {
+    local stamp="${_src_dir}/.downloaded.stamp"
+
+    if [ -f "${stamp}" ]; then
+        echo "Sources already present, skipping download/unpack"
+        return 0
+    fi
+
+    python3 "${_main_repo}/utils/downloads.py" retrieve \
+        -i "${_main_repo}/downloads.ini" "${_platform_dir}/downloads.ini" -c "${_dl_cache}" || return
+    python3 "${_main_repo}/utils/downloads.py" unpack \
+        -i "${_main_repo}/downloads.ini" "${_platform_dir}/downloads.ini" -c "${_dl_cache}" \
+        "${_src_dir}" || return
+
+    python3 "${_main_repo}/utils/downloads.py" retrieve \
+        -i "${_main_repo}/deps.ini" -c "${_dl_cache}" || return
+    python3 "${_main_repo}/utils/downloads.py" unpack \
+        -i "${_main_repo}/deps.ini" -c "${_dl_cache}" "${_src_dir}" || return
+
+    touch "${stamp}"
+}
+
+helium_patches() {
+    if [ ! -f "${_src_dir}/.helium-patched.stamp" ]; then
+        python3 "${_main_repo}/utils/prune_binaries.py" --keep-build-dependencies \
+            "${_src_dir}" "${_main_repo}/pruning.list" || return
+        # Also copies Helium's chromium/ directory into the tree.
+        python3 "${_main_repo}/utils/patches.py" apply "${_src_dir}" "${_main_repo}/patches" || return
+        touch "${_src_dir}/.helium-patched.stamp"
+    fi
+}
+
+helium_resources() {
+    python3 "${_main_repo}/utils/generate_resources.py" \
+        "${_main_repo}/resources/generate_resources.txt" "${_main_repo}/resources" || return
+    python3 "${_main_repo}/utils/replace_resources.py" \
+        "${_main_repo}/resources/helium_resources.txt" "${_main_repo}/resources" "${_src_dir}"
+}
+
+# Appends Helium's version to chrome/VERSION; it may only run once per tree.
+helium_version() {
+    if [ ! -f "${_src_dir}/.version.stamp" ]; then
+        python3 "${_main_repo}/utils/helium_version.py" \
+            --tree "${_main_repo}" \
+            --platform-tree "${_platform_dir}" \
+            --chromium-tree "${_src_dir}" || return
+        touch "${_src_dir}/.version.stamp"
+    fi
+}
+
+zelium_patches() {
+    if [ -f "${_src_dir}/.zelium-patched.stamp" ]; then
+        return 0
+    fi
+
+    # Fails when zelium's patches drop a line of Helium's that patches/helium-removals doesn't list.
+    python3 "${_zelium_dir}/scripts/check_patches.py" || return
+    # Applies patches/series with patch --fuzz=0 and keeps a copy in .zelium-applied.
+    python3 "${_zelium_dir}/scripts/sync_patches.py" \
+        "${_src_dir}" "${_zelium_dir}/patches" "${_src_dir}/.zelium-applied" || return
+    # zelium's new source files, copied in next to Helium's.
+    if [ -d "${_zelium_dir}/chromium" ]; then
+        python3 "${_main_repo}/utils/mount.py" mount -d "${_zelium_dir}/chromium" "${_src_dir}" || return
+    fi
+
+    touch "${_src_dir}/.zelium-patched.stamp"
+}
+
+apply_domsub() {
+    if [ ! -f "${_src_dir}/.domsub.stamp" ]; then
+        python3 "${_main_repo}/utils/domain_substitution.py" apply \
+            -r "${_main_repo}/domain_regex.list" \
+            -f "${_main_repo}/domain_substitution.list" \
+            "${_src_dir}" || return
+        touch "${_src_dir}/.domsub.stamp"
+    fi
+}
+
+helium_translations() {
+    if [ ! -f "${_src_dir}/.translations.stamp" ]; then
+        python3 "${_main_repo}/utils/i18n_apply.py" -t "${_src_dir}" || return
+        touch "${_src_dir}/.translations.stamp"
+    fi
+}
+
+# Helium publishes PGO profiles for x86_64 only. A profile built from Helium still fits most of
+# zelium: clang skips the functions whose code changed.
+fetch_pgo_profile() {
+    local with_pgo="${1:-false}"
+
+    rm -f "${_src_dir}/${_pgo_profile}"
+    if [ "$with_pgo" != true ] || [ "$_build_arch" != x64 ]; then
+        return 0
+    fi
+
+    # Prints a note and exits 0 when there is no profile for this Chromium version.
+    python3 "${_main_repo}/utils/pgo_profile.py" --id linux-x86_64 -o "${_src_dir}/${_pgo_profile}" || return
+}
+
+write_gn_args() {
+    local computed
+    computed="$(mktemp)"
+
+    {
+        echo "target_cpu=\"${_build_arch}\""
+
+        if [ -f "${_src_dir}/${_pgo_profile}" ]; then
+            echo "pgo_data_path=\"//${_pgo_profile}\""
+        else
+            echo "chrome_pgo_phase=0"
+        fi
+
+        if command -v sccache >/dev/null 2>&1 && env | grep -q '^SCCACHE_'; then
+            echo 'cc_wrapper="sccache"'
+        elif command -v ccache >/dev/null 2>&1; then
+            echo 'cc_wrapper="ccache"'
+        fi
+    } > "${computed}"
+
+    mkdir -p "${_out_dir}"
+    # Later files override earlier ones.
+    python3 "${_root_dir}/scripts/merge_gn_args.py" \
+        "${_main_repo}/flags.gn" \
+        "${_platform_dir}/flags.linux.gn" \
+        "${_root_dir}/flags.zelium.gn" \
+        "${computed}" > "${_out_dir}/args.gn" || return
+    rm -f "${computed}"
+
+    cat "${_out_dir}/args.gn"
+}
+
+gn_gen() {
+    (cd "${_src_dir}" && ./buildtools/linux64/gn gen out/Default --fail-on-unused-args)
+}
+
+# The commit checked out in a repository or submodule, or "unknown" when the directory isn't the
+# top of one (a plain copy inside another repository would report that repository's commit).
+__git_rev() {
+    local top
+    top="$(git -c safe.directory='*' -C "$1" rev-parse --show-toplevel 2>/dev/null)" \
+        && [ "$(cd "$1" && pwd -P)" = "$(cd "$top" && pwd -P)" ] \
+        && git -c safe.directory='*' -C "$1" rev-parse HEAD 2>/dev/null \
+        || echo unknown
+}
+
+# Writes build/release.env, which packaging and the release read, so neither of them needs the
+# submodules. The version is Helium's with zelium's revision.txt after it: 0.23.0.1-z1. A build of
+# a zelium commit other than the one the submodule pins gets the commit appended: 0.23.0.1-z1.gabc1234.
+write_release_info() {
+    local helium_version revision zelium_commit pinned suffix='' pinned_build=true
+
+    helium_version="$(python3 "${_main_repo}/utils/helium_version.py" \
+        --tree "${_main_repo}" --platform-tree "${_platform_dir}" --print)" || return
+    revision="$(tr -dc '0-9' < "${_root_dir}/revision.txt")"
+    zelium_commit="$(__git_rev "${_zelium_dir}")"
+    pinned="$(git -c safe.directory='*' -C "${_root_dir}" ls-tree HEAD zelium 2>/dev/null \
+        | awk '{print $3}')" || pinned=''
+
+    if [ -z "$revision" ]; then
+        echo "revision.txt holds no number" >&2
+        return 1
+    fi
+
+    if [ "$zelium_commit" != unknown ] && [ "$pinned" != "$zelium_commit" ]; then
+        suffix=".g${zelium_commit:0:7}"
+        pinned_build=false
+    fi
+
+    cat > "${_release_info}" <<EOF
+ZELIUM_VERSION=${helium_version}-z${revision}${suffix}
+ZELIUM_PACKAGE_VERSION=${helium_version}+z${revision}${suffix}
+ZELIUM_REVISION=${revision}
+ZELIUM_PINNED=${pinned_build}
+HELIUM_VERSION=${helium_version}
+CHROMIUM_VERSION=$(tr -d '[:space:]' < "${_main_repo}/chromium_version.txt")
+ZELIUM_COMMIT=${zelium_commit}
+HELIUM_LINUX_COMMIT=$(__git_rev "${_platform_dir}")
+HELIUM_CHROMIUM_COMMIT=$(__git_rev "${_main_repo}")
+ZELIUM_LINUX_COMMIT=$(__git_rev "${_root_dir}")
+TARGET_CPU=${_build_arch}
+EOF
+    cat "${_release_info}"
+}
+
+# Everything before the compile. with_pgo: true to fetch Helium's PGO profile (x86_64 only).
+prepare_tree() {
+    local with_pgo="${1:-true}"
+
+    check_sources || return
+    fetch_sources || return
+    helium_patches || return
+    helium_resources || return
+    helium_version || return
+    zelium_patches || return
+    apply_domsub || return
+    helium_translations || return
+    fetch_pgo_profile "$with_pgo" || return
+    write_gn_args || return
+    gn_gen || return
+    write_release_info || return
+}
+
+build() {
+    cd "${_src_dir}" || return
+    SISO_PATH="${SISO_PATH:-${_src_dir}/third_party/siso/cipd/siso}" \
+        python3 third_party/depot_tools/autoninja.py -C out/Default chrome chromedriver "$@"
+}

@@ -1,0 +1,58 @@
+name: Update zelium
+
+# Moves the zelium submodule to the newest commit of a zelium branch, bumps revision.txt, and
+# checks that the result still prepares (verify.yml) before anyone spends a day building it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      zelium-branch:
+        description: "The zelium branch to follow"
+        type: string
+        default: main
+      push:
+        description: "Commit straight to this branch instead of opening a pull request"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: bump
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    name: Update the submodule
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.bump.outputs.changed }}
+      ref: ${{ steps.bump.outputs.ref }}
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v4
+
+      - name: Check out zelium
+        uses: ./.github/actions/sources
+        with:
+          token: ${{ secrets.ZELIUM_REPO_TOKEN }}
+
+      - name: Update zelium
+        id: bump
+        env:
+          ZELIUM_REPO_TOKEN: ${{ secrets.ZELIUM_REPO_TOKEN }}
+          ZELIUM_BRANCH: ${{ inputs.zelium-branch }}
+          BUMP_PUSH: ${{ inputs.push }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash ./.github/scripts/bump.sh
+
+  verify:
+    name: Verify
+    needs: bump
+    if: needs.bump.outputs.changed == 'true'
+    uses: ./.github/workflows/verify.yml
+    secrets: inherit
+    with:
+      ref: ${{ needs.bump.outputs.ref }}

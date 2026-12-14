@@ -1,0 +1,8 @@
+# GN args of zelium's Linux release builds, merged over Helium's flags.gn and helium-linux's
+# flags.linux.gn by scripts/merge_gn_args.py: an arg set here replaces Helium's value.
+#
+# Empty on purpose: releases keep Helium's official configuration (is_official_build, ThinLTO,
+# CFI, PGO where Helium publishes a profile). zelium's flags.dev.gn is for its development builds
+# only (component build, no symbols) and is not used here.
+#
+# target_cpu, pgo_data_path/chrome_pgo_phase and cc_wrapper are set by scripts/shared.sh.

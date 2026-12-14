@@ -1,0 +1,81 @@
+name: Build zelium part
+description: >-
+  One link of the chained build: loads the builder image, takes over the build tree of the job
+  before, prepares or compiles for up to 5 hours, and hands the tree on as an artifact
+
+inputs:
+  step:
+    description: "'prepare' prepares the tree up to gn gen; 'build' compiles"
+    required: false
+    default: "build"
+  final:
+    description: "If 'true', this job is the last and fails if it runs out of time"
+    required: false
+    default: "false"
+  pgo:
+    description: "If 'true', the prepare step fetches Helium's PGO profile (x86_64 only)"
+    required: false
+    default: "true"
+
+outputs:
+  status:
+    description: "'running' if the build isn't complete, 'completed' if it is"
+    value: ${{ steps.build.outputs.status }}
+
+runs:
+  using: composite
+  steps:
+    - name: Download Docker image
+      uses: actions/download-artifact@v4
+      with:
+        name: docker-image-${{ env.ARCH }}
+        path: /tmp
+
+    - name: Load Docker image
+      shell: bash
+      run: docker load -i /tmp/zelium-builder.tar && rm -f /tmp/zelium-builder.tar
+
+    - name: Free up runner space
+      if: runner.environment == 'github-hosted'
+      shell: bash
+      run: bash ./.github/scripts/cleanup.sh
+
+    - name: Download build cache
+      if: ${{ inputs.step != 'prepare' }}
+      uses: actions/download-artifact@v4
+      with:
+        name: build-cache-${{ env.ARCH }}
+        path: .github/cache/
+
+    - name: Import build cache
+      if: ${{ inputs.step != 'prepare' }}
+      shell: bash
+      run: bash ./.github/scripts/import-cache.sh
+
+    - name: Run sccache-cache
+      uses: mozilla-actions/sccache-action@v0.0.9
+
+    - name: Build
+      id: build
+      shell: bash
+      env:
+        _ci_step: ${{ inputs.step }}
+        _with_pgo: ${{ inputs.pgo }}
+        _use_existing_image: true
+        _gha_final: ${{ inputs.final }}
+        _runner_environment: ${{ runner.environment }}
+      run: bash ./scripts/docker-build.sh
+
+    - name: Export build cache
+      shell: bash
+      run: bash ./.github/scripts/export-cache.sh
+
+    - name: Upload build cache
+      uses: actions/upload-artifact@v4
+      with:
+        name: build-cache-${{ env.ARCH }}
+        path: .github/cache/build-cache-${{ env.ARCH }}.tar.zst
+        if-no-files-found: error
+        overwrite: true
+        retention-days: 1
+        compression-level: 0
