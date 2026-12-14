@@ -79,6 +79,10 @@ jobs:
         if: runner.environment == 'github-hosted'
         run: bash ./.github/scripts/cleanup.sh
 
+      - name: Add swap
+        if: runner.environment == 'github-hosted'
+        run: bash ./.github/scripts/setup-swap.sh
+
       - name: Run sccache-cache
         uses: mozilla-actions/sccache-action@v0.0.9
 

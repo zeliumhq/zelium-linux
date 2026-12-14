@@ -163,18 +163,74 @@ helium_translations() {
     fi
 }
 
-# Helium publishes PGO profiles for x86_64 only. A profile built from Helium still fits most of
-# zelium: clang skips the functions whose code changed.
-fetch_pgo_profile() {
-    local with_pgo="${1:-false}"
+# An error or warning that GitHub Actions shows on the run's page (_runner_environment is set in
+# CI), or a line on stderr elsewhere.
+__annotate() {
+    local level="$1"
+    shift
+    if [ -n "${_runner_environment:-}" ]; then
+        echo "::${level}::$*"
+    else
+        echo "${level}: $*" >&2
+    fi
+}
 
+# Whether $1 is an indexed LLVM profile (llvm/ProfileData/InstrProf.h: IndexedInstrProf::Magic).
+__is_profdata() {
+    [ -s "$1" ] && [ "$(head -c 8 "$1" | od -An -tx1 | tr -d ' \n')" = ff6c70726f666981 ]
+}
+
+# The PGO profile of a with_pgo=true build, the first of:
+#   1. Helium's profile for this architecture (linux-x86_64, linux-arm64) of this Chromium branch.
+#      A profile trained on Helium still fits most of zelium: clang skips the functions whose code
+#      changed.
+#   2. The profile of Google's official Chrome that chrome/build/linux.pgo.txt names, when Helium
+#      has none yet (right after a Chromium update) or it can't be fetched. GN uses that one
+#      profile for every Linux CPU (build/config/compiler/pgo/BUILD.gn), so arm64 gets it too.
+#   3. Neither: the step fails. A release without PGO is slower, so that has to be asked for
+#      (with_pgo=false), not happen because a download failed.
+# Sets _pgo_data_path, relative to the tree, for write_gn_args; empty builds without PGO.
+fetch_pgo_profile() {
+    local with_pgo="${1:-false}" helium_id google_name
+
+    _pgo_data_path=''
     rm -f "${_src_dir}/${_pgo_profile}"
-    if [ "$with_pgo" != true ] || [ "$_build_arch" != x64 ]; then
+    if [ "$with_pgo" != true ]; then
         return 0
     fi
 
-    # Prints a note and exits 0 when there is no profile for this Chromium version.
-    python3 "${_main_repo}/utils/pgo_profile.py" --id linux-x86_64 -o "${_src_dir}/${_pgo_profile}" || return
+    case "$_build_arch" in
+        x64) helium_id=linux-x86_64 ;;
+        arm64) helium_id=linux-arm64 ;;
+        *) __annotate error "no PGO profile is published for ${_build_arch}"; return 1 ;;
+    esac
+
+    # Prints a note and exits 0 when there is no profile for this Chromium branch or it can't be
+    # fetched; a crash of the script falls back to Google's profile as well.
+    if ! python3 "${_main_repo}/utils/pgo_profile.py" --id "$helium_id" \
+            -o "${_src_dir}/${_pgo_profile}"; then
+        echo "Helium's pgo_profile.py failed"
+    fi
+    if __is_profdata "${_src_dir}/${_pgo_profile}"; then
+        _pgo_data_path="${_pgo_profile}"
+        echo "PGO: Helium's ${helium_id} profile"
+        return 0
+    fi
+    rm -f "${_src_dir}/${_pgo_profile}"
+
+    google_name="$(tr -d '[:space:]' < "${_src_dir}/chrome/build/linux.pgo.txt")" || google_name=''
+    if [ -n "$google_name" ] && python3 "${_root_dir}/scripts/google_pgo_profile.py" \
+            "$google_name" "${_src_dir}/chrome/build/pgo_profiles/${google_name}"; then
+        _pgo_data_path="chrome/build/pgo_profiles/${google_name}"
+        __annotate warning "PGO: no usable Helium ${helium_id} profile for this Chromium version;" \
+            "building with Google's ${google_name}"
+        return 0
+    fi
+
+    __annotate error "No PGO profile: neither Helium's ${helium_id} profile nor Google's" \
+        "${google_name:-(chrome/build/linux.pgo.txt is missing)} could be fetched." \
+        "Retry, or build without PGO (pgo: false in build.yml, scripts/build.sh --no-pgo)."
+    return 1
 }
 
 write_gn_args() {
@@ -184,8 +240,8 @@ write_gn_args() {
     {
         echo "target_cpu=\"${_build_arch}\""
 
-        if [ -f "${_src_dir}/${_pgo_profile}" ]; then
-            echo "pgo_data_path=\"//${_pgo_profile}\""
+        if [ -n "${_pgo_data_path:-}" ]; then
+            echo "pgo_data_path=\"//${_pgo_data_path}\""
         else
             echo "chrome_pgo_phase=0"
         fi
@@ -262,7 +318,8 @@ EOF
     cat "${_release_info}"
 }
 
-# Everything before the compile. with_pgo: true to fetch Helium's PGO profile (x86_64 only).
+# Everything before the compile. with_pgo: true builds with a PGO profile (see fetch_pgo_profile)
+# and fails without one; false builds without PGO.
 prepare_tree() {
     local with_pgo="${1:-true}"
 

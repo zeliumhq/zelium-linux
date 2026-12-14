@@ -27,7 +27,7 @@ on:
         type: string
         default: ""
       pgo:
-        description: "Use Helium's PGO profile (x86_64)"
+        description: "Build with PGO: Helium's profile, else Google's (fails without either)"
         type: boolean
         default: true
       do-release:

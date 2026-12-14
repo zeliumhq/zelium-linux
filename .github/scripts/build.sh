@@ -6,7 +6,8 @@
 #                     next job can continue; writes status=running|completed to GITHUB_OUTPUT
 #   _ci_step=all      prepares and compiles in one go, without a time limit (single-job builds)
 #
-# _with_pgo=false skips Helium's PGO profile; _gha_final=true makes running out of time an error.
+# _with_pgo=false builds without PGO (with it, a missing profile fails the prepare step);
+# _gha_final=true makes running out of time an error.
 set -euxo pipefail
 
 # shellcheck source=scripts/shared.sh

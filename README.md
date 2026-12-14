@@ -18,7 +18,9 @@ follows closely.
 3. zelium's `patches/series` (`--fuzz=0`, checked first by `check_patches.py`), then zelium's
    `chromium/` overlay
 4. Domain substitution and Helium's translations
-5. Helium's PGO profile (x86_64 only; built without one if Helium has none for this version)
+5. The PGO profile: Helium's for the architecture (`linux-x86_64`, `linux-arm64`), else Google's
+   that `chrome/build/linux.pgo.txt` names (right after a Chromium update Helium hasn't trained
+   yet). With neither the build fails; `--no-pgo` / the `pgo` input builds without PGO
 6. GN args: Helium's `flags.gn` and `flags.linux.gn`, then `flags.zelium.gn`, then the target CPU,
    PGO and sccache. A later file wins for the same key.
 7. `gn gen out/Default`, and `build/release.env` with the version and the commits built
@@ -95,8 +97,10 @@ A Chromium official build (ThinLTO, CFI) is heavy for GitHub's standard runners:
   Free plans include 500 MB of Actions storage; check that the account can store it.
 - sccache keeps objects in the repository's Actions cache (10 GB), which makes rebuilds of a
   similar tree much faster than a cold build.
-- `cleanup.sh` frees the runner's disk and adds swap when it has less than 32 GB of memory, so
-  that the LTO link of `chrome` survives on a 7 GB runner, slowly.
+- `cleanup.sh` frees the runner's disk. `setup-swap.sh`, right before each compile, tops swap up
+  to 16 GB on runners with less than 32 GB of memory, so that the LTO link of `chrome` survives
+  on a 7 GB runner, slowly. The swapfile goes on the runner's temporary disk if it has one, and on
+  the build's disk only as far as that leaves 40 GB free for the build.
 
 ## Building locally
 
@@ -110,7 +114,7 @@ cd zelium-linux
 ```
 
 Without Docker, on a machine that has Chromium's build dependencies: `./scripts/build.sh` (add
-`--no-pgo` to leave Helium's profile out), then `./scripts/package.sh`.
+`--no-pgo` to build without PGO), then `./scripts/package.sh`.
 
 ## License
 
