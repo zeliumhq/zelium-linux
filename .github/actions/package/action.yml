@@ -1,7 +1,8 @@
 name: Package zelium
 description: >-
   Packages the built tree as an AppImage, a .tar.xz and a .deb, signs them when a GPG key is
-  given, and uploads them as artifacts
+  given and uploads them as artifacts. It signs no provenance: build-parts.yml's attest job does,
+  from the checksums output, in a job that never sees the build tree
 
 inputs:
   from-cache:
@@ -21,6 +22,11 @@ outputs:
   version:
     description: "zelium's version, as in the file names"
     value: ${{ steps.info.outputs.version }}
+  checksums:
+    description: >-
+      sha256sum lines (digest, two spaces, file name) of the AppImage, .zsync, tarball, symbols
+      and .deb, for actions/attest-build-provenance's subject-checksums
+    value: ${{ steps.checksums.outputs.checksums }}
 
 runs:
   using: composite
@@ -73,17 +79,51 @@ runs:
         fi
         bash ./package/docker-package.sh
 
+    # build/release.env comes out of the build container with the tree: it is read as data
+    # (scripts/release-env.sh), never run, and written back out in its strict form.
     - name: Read release info
       id: info
       shell: bash
       run: |
-        . build/release.env
+        # shellcheck source=scripts/release-env.sh
+        . scripts/release-env.sh
+        read_release_env build/release.env
         {
           echo "version=${ZELIUM_VERSION}"
           echo "package-version=${ZELIUM_PACKAGE_VERSION}"
         } >> "$GITHUB_OUTPUT"
-        cp build/release.env "build/release/zelium-${ZELIUM_VERSION}-${ARCH}.env"
+        write_release_env > "build/release/zelium-${ZELIUM_VERSION}-${ARCH}.env"
         ls -la build/release
+
+    - name: Checksums for the provenance
+      id: checksums
+      shell: bash
+      env:
+        VERSION: ${{ steps.info.outputs.version }}
+      run: |
+        cd build/release
+        files=("zelium-${VERSION}-${ARCH}.AppImage" "zelium-${VERSION}-${ARCH}.AppImage.zsync"
+               "zelium-${VERSION}-${ARCH}_linux.tar.xz" "zelium-${VERSION}-${ARCH}_symbols.zip")
+        shopt -s nullglob
+        debs=(zelium-bin_*.deb)
+        if [ ${#debs[@]} -eq 0 ]; then
+          echo "::error::no zelium-bin_*.deb in build/release"
+          exit 1
+        fi
+        files+=("${debs[@]}")
+        for file in "${files[@]}"; do
+          if [ ! -f "$file" ] || [ -L "$file" ]; then
+            echo "::error::$file is missing"
+            exit 1
+          fi
+        done
+        sha256sum -- "${files[@]}" | tee checksums.txt
+        {
+          echo "checksums<<ZELIUM_CHECKSUMS_EOF"
+          cat checksums.txt
+          echo "ZELIUM_CHECKSUMS_EOF"
+        } >> "$GITHUB_OUTPUT"
+        rm checksums.txt
 
     - name: Upload AppImage artifact
       uses: ./.github/actions/upload-artifact

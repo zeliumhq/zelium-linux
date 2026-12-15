@@ -21,8 +21,10 @@ _app_dir="$_release_dir/Zelium.AppDir"
 _app_name="zelium"
 _binary="helium"
 
-# shellcheck disable=SC1091
-. "$_build_dir/release.env"
+# Data out of the build container, not code (see scripts/release-env.sh).
+# shellcheck source=scripts/release-env.sh
+. "$_root_dir/scripts/release-env.sh"
+read_release_env "$_build_dir/release.env"
 _version="$ZELIUM_VERSION"
 
 _arch=$(grep '^target_cpu' "$_out_dir/args.gn" \

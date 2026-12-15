@@ -12,8 +12,10 @@ _release_dir="$_root_dir/build/release"
 _spec_name="zelium-bin.spec"
 _metainfo_name="io.github.zeliumhq.zelium.metainfo.xml"
 
-# shellcheck disable=SC1091
-. "$_root_dir/build/release.env"
+# Data out of the build container, not code (see scripts/release-env.sh).
+# shellcheck source=scripts/release-env.sh
+. "$_root_dir/scripts/release-env.sh"
+read_release_env "$_root_dir/build/release.env"
 
 _tarball="$(realpath "${1:-}")"
 

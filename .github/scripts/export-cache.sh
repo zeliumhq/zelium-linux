@@ -26,6 +26,8 @@ cd "$_base_dir"
 mkdir -p "$(dirname "$_cache_tar")"
 rm -rf "build/download_cache"
 
+# The build container wrote build/: a marker it left as a link must not lead these writes out.
+rm -f "$_marker" "$_marker.mtime"
 : > "$_marker"
 find "$_marker" -maxdepth 0 -printf '%T@\n' > "$_marker.mtime"
 

@@ -1,7 +1,8 @@
 name: Build zelium part
 description: >-
   One link of the chained build: loads the builder image, takes over the build tree of the job
-  before, prepares or compiles for up to 5 hours, and hands the tree on as an artifact
+  before, prepares or compiles for up to 5 hours (with the remote compile cache when it is on),
+  and hands the tree on as an artifact
 
 inputs:
   step:
@@ -18,11 +19,57 @@ inputs:
       either; 'false' builds without PGO
     required: false
     default: "true"
+  cache:
+    description: >-
+      The remote compile cache (reapi-cache-start): 'off', 'read' or 'write'. Anything but 'off'
+      also makes the prepare step generate the tree with use_remoteexec=true, which siso needs to
+      look compiles up in a cache; a compile step without the cache running then builds locally.
+      'write' on a runner that isn't GitHub-hosted reads only
+    required: false
+    default: "off"
+  cache-slot:
+    description: "The cache's manifest slot, linux-<arch>-<profile>"
+    required: false
+    default: ""
+  part:
+    description: "This part's number, 01 to 10, for the name of its cache manifest artifact"
+    required: false
+    default: "01"
+  proxy-sha256:
+    description: "The proxy job's sha256 output; empty runs the compile without the cache"
+    required: false
+    default: ""
+  proxy-commit:
+    description: "The proxy job's commit output"
+    required: false
+    default: ""
+  cache-endpoint:
+    description: "secrets.ZELIUM_CACHE_ENDPOINT"
+    required: false
+    default: ""
+  cache-ca-cert:
+    description: "secrets.ZELIUM_CACHE_CA_CERT"
+    required: false
+    default: ""
+  cache-client-cert:
+    description: "secrets.ZELIUM_CACHE_CLIENT_CERT"
+    required: false
+    default: ""
+  cache-client-key:
+    description: "secrets.ZELIUM_CACHE_CLIENT_KEY"
+    required: false
+    default: ""
 
 outputs:
   status:
     description: "'running' if the build isn't complete, 'completed' if it is"
     value: ${{ steps.build.outputs.status }}
+  manifest:
+    description: "'true' when this part uploaded a cache manifest for its cache_part job"
+    value: ${{ steps.cache-stop.outputs.manifest || 'false' }}
+  manifest-sha256:
+    description: "The SHA-256 of that manifest"
+    value: ${{ steps.cache-stop.outputs.manifest-sha256 }}
 
 runs:
   using: composite
@@ -64,10 +111,27 @@ runs:
       shell: bash
       run: bash ./.github/scripts/setup-swap.sh
 
+    # Only around the compile: the prepare step only needs use_remoteexec in its GN args. Only a
+    # GitHub-hosted runner writes: build-parts.yml's cache_part jobs attest nothing else.
+    - name: Start the remote cache
+      id: cache
+      if: ${{ inputs.step != 'prepare' && inputs.cache != 'off' && inputs.proxy-sha256 != '' }}
+      uses: ./.github/actions/reapi-cache-start
+      with:
+        mode: ${{ (inputs.cache == 'write' && runner.environment != 'github-hosted') && 'read' || inputs.cache }}
+        slot: ${{ inputs.cache-slot }}
+        proxy-sha256: ${{ inputs.proxy-sha256 }}
+        proxy-commit: ${{ inputs.proxy-commit }}
+        endpoint: ${{ inputs.cache-endpoint }}
+        ca-cert: ${{ inputs.cache-ca-cert }}
+        client-cert: ${{ inputs.cache-client-cert }}
+        client-key: ${{ inputs.cache-client-key }}
+
     # A GitHub-hosted job is cancelled 6 hours in, which ends the chain. The compile stops 5 h 15 min
     # into the job at the latest (and after 5 hours of compiling): normally the steps before take
     # a few minutes, but artifact downloads that needed their retries mustn't eat into the
-    # 45 minutes that stopping siso, packing the tree and uploading it (retries too) may take.
+    # 45 minutes that stopping siso, uploading the cache's manifest, packing the tree and
+    # uploading it (retries too) may take.
     - name: Build
       id: build
       shell: bash
@@ -77,6 +141,9 @@ runs:
         _use_existing_image: true
         _gha_final: ${{ inputs.final }}
         _runner_environment: ${{ runner.environment }}
+        _use_remoteexec: ${{ inputs.cache != 'off' }}
+        _reapi: ${{ steps.cache.outputs.mode }}
+        _reapi_address: ${{ steps.cache.outputs.address }}
       run: |
         deadline=$((${ZELIUM_JOB_STARTED_AT:-$(date +%s)} + 315 * 60))
         _task_timeout=$((deadline - $(date +%s)))
@@ -88,6 +155,16 @@ runs:
         echo "compiling for at most ${_task_timeout} s"
         export _task_timeout
         bash ./scripts/docker-build.sh
+
+    # Also after a failed compile, for its summary; a part that stopped at its deadline succeeded
+    # and hands its manifest on like a finished build.
+    - name: Stop the remote cache
+      id: cache-stop
+      if: ${{ always() && (steps.cache.outputs.mode == 'read' || steps.cache.outputs.mode == 'write') }}
+      uses: ./.github/actions/reapi-cache-stop
+      with:
+        build-ok: ${{ steps.build.outcome == 'success' }}
+        part: ${{ inputs.part }}
 
     - name: Export build cache
       shell: bash

@@ -8,7 +8,9 @@ _base_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && cd ../.. && 
 _cache_tar="$_base_dir/.github/cache/build-cache-$ARCH.tar.zst"
 _marker="$_base_dir/build/.mtime-marker"
 
-zstd -d -c "${_cache_tar}" | tar -xf - -C "${_base_dir}"
+# Only build/: the tarball is the build container's output, and nothing in it may land on the
+# scripts that the steps after this one run.
+zstd -d -c "${_cache_tar}" | tar -xf - -C "${_base_dir}" build
 
 # we no longer need the tarball once it's
 # extracted, so let's get rid of it

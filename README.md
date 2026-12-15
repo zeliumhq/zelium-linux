@@ -22,8 +22,9 @@ follows closely.
    that `chrome/build/linux.pgo.txt` names (right after a Chromium update Helium hasn't trained
    yet). With neither the build fails; `--no-pgo` / the `pgo` input builds without PGO
 6. GN args: Helium's `flags.gn` and `flags.linux.gn`, then `flags.zelium.gn`, then the target CPU
-   and PGO (and sccache or ccache when a build outside Docker finds one). A later file wins for
-   the same key.
+   and PGO, and `use_remoteexec=true` for the [remote compile cache](#build-cache-and-verifying-releases)
+   (or sccache or ccache when a build outside Docker finds one). A later file wins for the same
+   key.
 7. `gn gen out/Default`, and `build/release.env` with the version and the commits built
 
 Unlike Helium, a zelium build does not run `name_substitution.py`: zelium's `branding.patch`
@@ -44,9 +45,9 @@ otherwise (`bump.yml` does this). A build of a zelium commit other than the pinn
 
 | Workflow | What it does |
 |---|---|
-| `build.yml` | The build. Run by hand: architecture, runner, mode, PGO, release or not |
-| `build-parts.yml` | Called by `build.yml`: a prepare job, ten chained build jobs of up to 5 h, a package job |
-| `build-single.yml` | Called by `build.yml`: one job that prepares, builds and packages, for self-hosted runners |
+| `build.yml` | The build. Run by hand: architecture, runner, mode, PGO, remote cache, release or not |
+| `build-parts.yml` | Called by `build.yml`: a prepare job, ten chained build jobs of up to 5 h, a package job, and the jobs that sign (below) |
+| `build-single.yml` | Called by `build.yml`: one job that prepares, builds and packages, for self-hosted runners; never released |
 | `verify.yml` | Prepares the tree without compiling (about 30 min), on pull requests and after `bump.yml` |
 | `bump.yml` | Moves `zelium` to the newest commit of a branch, bumps `revision.txt`, opens a PR |
 
@@ -56,11 +57,14 @@ the architectures are inputs of `build.yml`:
 
 - `runner`: a runner label (`ubuntu-latest`, a larger runner's name) or a JSON array of labels
   (`["self-hosted","linux","x64"]`). Empty uses the `ZELIUM_RUNNER` variable, else `ubuntu-latest`.
-- `mode`: `parts` (any runner) or `single` (self-hosted only: one job of up to 72 h). `default`
-  uses the `ZELIUM_BUILD_MODE` variable, else `parts`.
+- `mode`: `parts` (any runner) or `single` (self-hosted only: one job of up to 72 h, read-only
+  cache, no provenance, no release). `default` uses the `ZELIUM_BUILD_MODE` variable, else `parts`.
 - `arch`: `x86_64`, `arm64` or `both`. arm64 is cross-compiled on an x86_64 runner.
-- `do-release`: publish a GitHub release when every architecture built. The tag is the version,
-  so bump `revision.txt` before building the same zelium commit again.
+- `use-cache`: the [remote compile cache](#build-cache-and-verifying-releases) (on by default).
+  Off builds without any cache, and so does any build of a `zelium-ref`.
+- `do-release`: publish a GitHub release when every architecture built, in `parts` mode on
+  `ubuntu-latest`, `ubuntu-24.04` or `ubuntu-22.04` (the only builds whose packages are attested).
+  The tag is the version, so bump `revision.txt` before building the same zelium commit again.
 
 ## Setting up the repository
 
@@ -71,6 +75,10 @@ Secrets (Settings → Secrets and variables → Actions):
 | `ZELIUM_REPO_TOKEN` | Required. Reads the private `zeliumhq/zelium`: a fine-grained token with *Contents: read* on that repository (the organization has to allow fine-grained tokens), or a GitHub App token. It is only handed to git for the clone, never written to disk. |
 | `GPG_PRIVATE_KEY` | Optional. Armored private key; the tarball then gets a detached `.asc` signature. Without it the builds are unsigned and still succeed. |
 | `GPG_PASSPHRASE` | Optional, with `GPG_PRIVATE_KEY`. |
+| `ZELIUM_CACHE_ENDPOINT` | Optional, the remote compile cache: `grpcs://HOST:PORT` of the cache server. Without all four the builds run without the cache. |
+| `ZELIUM_CACHE_CA_CERT` | The CA (PEM) that the server's certificate must come from; no other root is trusted. |
+| `ZELIUM_CACHE_CLIENT_CERT` | The client certificate (PEM) the server requires. |
+| `ZELIUM_CACHE_CLIENT_KEY` | Its key. Written to the runner's temporary directory (0600) only until the proxy has read it, before the compile starts, and in a `cache_part` job only for the upload; never mounted into a container. |
 
 Variables (optional): `ZELIUM_RUNNER` and `ZELIUM_BUILD_MODE`, the defaults described above.
 
@@ -101,8 +109,9 @@ A Chromium official build (ThinLTO, CFI) is heavy for GitHub's standard runners:
   every output again whose mtime changed, which tar's default format (whole seconds) did to all
   of them. `import-cache.sh` checks this before a part starts, and each part prints how siso took
   over the tree (`load state done: eq:… new:… invalidate:…`).
-- No compiler cache: the repository's Actions cache (10 GB) holds a fraction of a Chromium
-  build's objects, and sccache in it never got a hit.
+- Compiles come from the [remote compile cache](#build-cache-and-verifying-releases) when an
+  earlier build of `main` compiled them already. The repository's Actions cache (10 GB) holds a
+  fraction of a Chromium build's objects, and sccache in it never got a hit.
 - What goes over the network is tried again when it fails, so that one dropped connection doesn't
   end a build of a day or more: artifacts up to three times (`.github/actions/upload-artifact`
   and `download-artifact`), the builder image twice (`.github/actions/builder-image`), and git,
@@ -115,6 +124,75 @@ A Chromium official build (ThinLTO, CFI) is heavy for GitHub's standard runners:
   tops swap up to 16 GB on runners with less than 32 GB of memory, so that the LTO link of
   `chrome` survives on a 7 GB runner, slowly. The swapfile goes on the runner's temporary disk if
   it has one, and on the build's disk only as far as that leaves 40 GB free for the build.
+
+## Build cache and verifying releases
+
+Builds share their C/C++ compiles through a REAPI cache server (bazel-remote behind strict mTLS),
+which they treat as untrusted storage. Between it and siso runs `reapi-trust-proxy`
+(`tools/reapi-trust-proxy` in zelium). A `proxy` job builds it once per run from zelium's `main`
+(never from a `zelium-ref`) on a GitHub-hosted runner, and every other job runs the downloaded
+binary only if its SHA-256 is the one that job reported. In a build job it listens on the gateway
+of Docker's default bridge (a private address such as `172.17.0.1`, with
+`-allow-private-listen`), which the build container reaches over `--network=bridge`; its control
+endpoint stays on the runner's loopback, out of the container's reach. The client key is deleted
+from the disk as soon as the proxy has read it, before the compile starts.
+
+- Every blob the server sends is checked against its SHA-256 before siso gets a byte of it. A
+  mismatch is rejected, the step compiles locally, and the job fails with
+  `SECURITY: CAS SHA-256 mismatch detected`.
+- Cache hits never come from the server's own action cache. They come from a manifest of action
+  results that a build of `main` (and of the pinned zelium) wrote, attested with
+  [`actions/attest-build-provenance`](https://github.com/actions/attest-build-provenance), and
+  stored as an opaque blob. The next build loads it only if this accepts it, and builds without
+  it otherwise:
+
+  ```sh
+  gh attestation verify ac.zst --repo zeliumhq/zelium-linux \
+      --signer-workflow zeliumhq/zelium-linux/.github/workflows/build-parts.yml@refs/heads/main \
+      --source-ref refs/heads/main --deny-self-hosted-runners
+  ```
+
+  The signer is the reusable workflow that ran the attest step, not `build.yml` that called it.
+  A manifest that GitHub says isn't attested so (no attestation, or one that fails this policy)
+  is replaced by the next write build that compiles anything; one that couldn't be checked (an
+  API or network error) or loaded is kept, and a build that added no results replaces nothing.
+- Who may sign: the build jobs (`prep`, `build_part_NN`) run the code they build and get
+  `contents: read` and `attestations: read` only, with the checkout mounted read-only in the
+  container except for `build/`. Each part that compiled something hands its manifest on as an
+  artifact; `cache_part_NN`, a GitHub-hosted job with no build code, checks it against the digest
+  the part reported, runs `reapi-trust-proxy inspect` on it, attests it and only then publishes
+  it. Only these jobs and `attest` (below) have `id-token: write` and `attestations: write`.
+- Only a chained build of `main` and the pinned zelium on `ubuntu-latest`, `ubuntu-24.04` or
+  `ubuntu-22.04` writes. Other builds of the pinned zelium, and every single-job (self-hosted)
+  build, read what `main` attested and store nothing; a build of a `zelium-ref`, whose code is
+  anyone's, runs without the cache.
+- siso never executes anything remotely (`-re_exec_enable=false`): a miss, or a hit whose output
+  is gone, compiles locally. Each architecture and profile has its own manifest slot,
+  `linux-x86_64-official`, `linux-arm64-official`, and `-nopgo` for builds without PGO.
+- The chained jobs still hand the build directory on as before: the cache saves compiles across
+  builds, while the tarball carries what it can't (siso's state, the generators', links' and Rust
+  steps' outputs) within one. Each part starts after the part before's `cache_part` job, from the
+  manifest it published.
+
+Each part's summary shows the slot, whether the manifest was verified, the hit rate and what was
+checked. `use-cache: false` in `build.yml` builds without any of it.
+
+Every package of a release carries build provenance (SLSA v1): the `attest` job of
+`build-parts.yml`, GitHub-hosted, signs the digests the package job reported without ever seeing
+the build tree, and the release job publishes only files whose attestation names this workflow,
+ref and commit and a GitHub-hosted runner. `release.env`, which comes out of the build container,
+is read as data (`scripts/release-env.sh`), never run. To check a download yourself, with the
+[GitHub CLI](https://cli.github.com/):
+
+```sh
+gh attestation verify zelium-0.23.0.1-z1-x86_64.AppImage --repo zeliumhq/zelium-linux \
+    --signer-workflow zeliumhq/zelium-linux/.github/workflows/build-parts.yml@refs/heads/main \
+    --deny-self-hosted-runners
+```
+
+Each release's notes give the command with its ref and commit pinned too
+(`--source-ref`, `--source-digest`). The attestations are listed at
+<https://github.com/zeliumhq/zelium-linux/attestations>.
 
 ## Building locally
 

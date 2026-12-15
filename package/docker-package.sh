@@ -37,6 +37,15 @@ if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
     _gpg_docker_flags=(-e GPG_PRIVATE_KEY -e GPG_PASSPHRASE -e SIGN_TARBALL=1)
 fi
 
+# The checkout read-only and build/ writable, as for the build (scripts/docker-build.sh): the tree
+# comes out of the build container, and the steps after this one run .github/ and scripts/ from
+# the checkout. build/release, where everything is written, has to be a directory of the tree, not
+# a link that the tree brought along.
+if [ -L "${_root_dir}/build/release" ]; then
+    rm -f "${_root_dir}/build/release"
+fi
+mkdir -p "${_root_dir}/build/release"
+
 cd "${_root_dir}" && docker run --rm -i \
     -u "${_user_uidgid}" \
     "${_gpg_docker_flags[@]}" \
@@ -44,5 +53,6 @@ cd "${_root_dir}" && docker run --rm -i \
     -e HOME=/home/builder \
     -e GNUPGHOME=/home/builder/.gnupg \
     -e MAKE_DEB="$_make_deb" \
-    -v "${_root_dir}:/repo" \
+    -v "${_root_dir}:/repo:ro" \
+    -v "${_root_dir}/build:/repo/build" \
     "${_image}" bash "/repo/scripts/package.sh" "$@"

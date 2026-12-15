@@ -4,13 +4,18 @@
 #   release.sh INFO_DIR FILES_DIR
 #
 # INFO_DIR holds the release info of each architecture (build/release.env, written by
-# scripts/shared.sh); FILES_DIR the AppImages, tarballs and .debs. The tag is zelium's version,
-# such as 0.23.0.1-z1, on the commit of this repository that was built. Needs GH_TOKEN with
-# contents: write, and the repository's history and tags (actions/checkout with fetch-depth: 0).
+# scripts/shared.sh and read here as data only, see scripts/release-env.sh); FILES_DIR the
+# AppImages, tarballs and .debs. The tag is zelium's version, such as 0.23.0.1-z1, on the commit
+# of this repository that was built. Every file must carry the build provenance that
+# build-parts.yml's attest job signed in this run, on a GitHub-hosted runner (gh attestation
+# verify). Needs GH_TOKEN with contents: write and attestations: read, and the repository's
+# history and tags (actions/checkout with fetch-depth: 0).
 set -euo pipefail
 
 # shellcheck source=scripts/retry.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../../scripts/retry.sh"
+# shellcheck source=scripts/release-env.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../../scripts/release-env.sh"
 
 info_dir="$1"
 files_dir="$2"
@@ -22,8 +27,13 @@ if [ ${#infos[@]} -eq 0 ]; then
     exit 1
 fi
 
-# Every architecture has to come from the same sources.
+# Every architecture's info has to be well formed (it is read, never run) and come from the same
+# sources.
 for info in "${infos[@]}"; do
+    if ! (read_release_env "$info"); then
+        echo "::error::$(basename "$info") is not a release info file; not releasing"
+        exit 1
+    fi
     if ! cmp -s <(grep -v '^TARGET_CPU=' "${infos[0]}") <(grep -v '^TARGET_CPU=' "$info"); then
         echo "::error::the architectures were built from different sources:"
         diff <(grep -v '^TARGET_CPU=' "${infos[0]}") <(grep -v '^TARGET_CPU=' "$info") || true
@@ -31,8 +41,7 @@ for info in "${infos[@]}"; do
     fi
 done
 
-# shellcheck disable=SC1090
-. "${infos[0]}"
+read_release_env "${infos[0]}"
 
 if [ "${ZELIUM_PINNED}" != true ]; then
     echo "::error::this build is of a zelium commit the submodule doesn't pin; releases are only made from pinned commits"
@@ -51,6 +60,37 @@ if [ ${#files[@]} -eq 0 ]; then
     echo "::error::no packages in $files_dir"
     exit 1
 fi
+
+# What gets published is what the package jobs of this run built and build-parts.yml's attest job
+# signed: provenance from this repository's build-parts.yml, this ref and this commit, made on a
+# GitHub-hosted runner, so a file swapped or added on its way through the artifacts stops the
+# release, and so does one attested by any other workflow (build-single.yml attests nothing).
+# Detached signatures (.asc) carry none and need none.
+signer_workflow="${GITHUB_REPOSITORY}/.github/workflows/build-parts.yml@${GITHUB_REF}"
+verify_attestation() {
+    gh attestation verify "$1" --repo "$GITHUB_REPOSITORY" \
+        --signer-workflow "$signer_workflow" --deny-self-hosted-runners \
+        --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" > /dev/null
+}
+for file in "${files[@]}"; do
+    case "$file" in
+        *.asc) continue ;;
+    esac
+    if ! RETRY_TIMES=3 retry verify_attestation "$file"; then
+        echo "::error::$(basename "$file") has no build provenance attestation by" \
+            "${signer_workflow} at ${GITHUB_SHA:0:12} on a GitHub-hosted runner; not releasing it"
+        exit 1
+    fi
+    echo "attested: $(basename "$file")"
+done
+
+# The file a user would most likely check, for the example in the notes.
+example="$(basename "${files[0]}")"
+for file in "${files[@]}"; do
+    case "$file" in
+        *.AppImage) example="$(basename "$file")"; break ;;
+    esac
+done
 
 (cd "$files_dir" && sha256sum -- * > SHA256SUMS)
 ls -la "$files_dir"
@@ -99,6 +139,23 @@ done
         echo
         echo "This build is not signed."
     fi
+    echo
+    echo "### Build verification"
+    echo
+    echo "Every AppImage, tarball and .deb has a"
+    echo "[build provenance attestation](https://github.com/${GITHUB_REPOSITORY}/attestations) (SLSA v1,"
+    echo "signed through Sigstore by the GitHub Actions run that built it, on GitHub-hosted runners)."
+    echo "Check a download with the [GitHub CLI](https://cli.github.com/):"
+    echo
+    echo '```sh'
+    echo "gh attestation verify ${example} --repo ${GITHUB_REPOSITORY} \\"
+    echo "    --signer-workflow ${signer_workflow} \\"
+    echo "    --deny-self-hosted-runners --source-ref ${GITHUB_REF} --source-digest ${GITHUB_SHA}"
+    echo '```'
+    echo
+    echo "Compiler outputs that came from the remote build cache were checked against their SHA-256"
+    echo "digests, and only cache entries attested by this repository's \`main\` were used: see"
+    echo "[the README](https://github.com/${GITHUB_REPOSITORY}#build-cache-and-verifying-releases)."
     echo
     echo "Built by [this run](${run_url})."
 } | tee release-notes.md

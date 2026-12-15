@@ -11,13 +11,14 @@ on:
       runner:
         description: >-
           runs-on of the build jobs: a label, or a JSON array of labels.
-          Empty: the ZELIUM_RUNNER repository variable, else ubuntu-latest
+          Empty: the ZELIUM_RUNNER repository variable, else ubuntu-latest.
+          Only ubuntu-latest, ubuntu-24.04 and ubuntu-22.04 write the remote cache and can be released
         type: string
         default: ""
       mode:
         description: >-
           parts: chained jobs of up to 6 h each, for GitHub-hosted runners.
-          single: one long job, for self-hosted runners only.
+          single: one long job, for self-hosted runners only (never released, reads the cache only).
           default: the ZELIUM_BUILD_MODE repository variable, else parts
         type: choice
         options: [default, parts, single]
@@ -30,8 +31,15 @@ on:
         description: "Build with PGO: Helium's profile, else Google's (fails without either)"
         type: boolean
         default: true
+      use-cache:
+        description: >-
+          Use the remote compile cache: verified hits for a build of the pinned zelium, and a
+          chained build of main on a GitHub-hosted runner also stores its results. A zelium-ref
+          builds without it. Off: a build without any cache
+        type: boolean
+        default: true
       do-release:
-        description: "Create a GitHub release when the build succeeds"
+        description: "Create a GitHub release when the build succeeds (chained builds on GitHub-hosted runners only)"
         type: boolean
         default: false
       prerelease:
@@ -39,10 +47,9 @@ on:
         type: boolean
         default: true
 
+# Every job asks for its own.
 permissions:
   contents: read
-  # to delete the run's build-cache artifacts once they're used
-  actions: write
 
 jobs:
   parts:
@@ -55,11 +62,20 @@ jobs:
       fail-fast: true
     uses: ./.github/workflows/build-parts.yml
     secrets: inherit
+    # The most any of its jobs gets: build-parts.yml grants id-token and attestations: write only to
+    # its cache_part and attest jobs (GitHub-hosted, no build code), actions: write only to its
+    # cleanup job; the build jobs get contents and attestations: read.
+    permissions:
+      contents: read
+      actions: write
+      id-token: write
+      attestations: write
     with:
       arch: ${{ matrix.arch }}
       runs-on: ${{ inputs.runner || vars.ZELIUM_RUNNER || 'ubuntu-latest' }}
       zelium-ref: ${{ inputs.zelium-ref }}
       pgo: ${{ inputs.pgo }}
+      use-cache: ${{ inputs.use-cache }}
 
   single:
     name: Build ${{ matrix.arch }} (one job)
@@ -71,22 +87,30 @@ jobs:
       fail-fast: true
     uses: ./.github/workflows/build-single.yml
     secrets: inherit
+    # Self-hosted: signs nothing, reads the cache's attestations only.
+    permissions:
+      contents: read
+      attestations: read
     with:
       arch: ${{ matrix.arch }}
       runs-on: ${{ inputs.runner || vars.ZELIUM_RUNNER || 'ubuntu-latest' }}
       zelium-ref: ${{ inputs.zelium-ref }}
       pgo: ${{ inputs.pgo }}
+      use-cache: ${{ inputs.use-cache }}
 
+  # Only from chained builds: their packages carry build-parts.yml's provenance, which release.sh
+  # requires (GitHub-hosted, this ref and commit); a single-job build's carry none.
   release:
     name: Create release
     needs: [parts, single]
     if: >-
-      always() && inputs.do-release && inputs.zelium-ref == ''
-      && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-      && contains(needs.*.result, 'success')
+      ${{ !cancelled() && inputs.do-release && inputs.zelium-ref == ''
+      && needs.parts.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # gh attestation verify of every file before it is published
+      attestations: read
     steps:
       - uses: actions/checkout@v4
         with:

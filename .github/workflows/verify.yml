@@ -77,6 +77,8 @@ jobs:
           _with_pgo: false
           _use_existing_image: true
           _runner_environment: ${{ runner.environment }}
+          # as build.yml prepares it by default (use-cache), so gn gen is checked with it
+          _use_remoteexec: true
         run: bash ./scripts/docker-build.sh
 
       - name: Show the GN args and release info

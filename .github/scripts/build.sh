@@ -2,12 +2,15 @@
 # CI entrypoint inside the builder container (scripts/docker-build.sh runs it when CI is set).
 #
 #   _ci_step=prepare  prepares the tree up to gn gen (needs the submodules)
-#   _ci_step=build    compiles for at most _task_timeout seconds (default 5 h), then stops so the
-#                     next job can continue; writes status=running|completed to GITHUB_OUTPUT
-#   _ci_step=all      prepares and compiles in one go, without a time limit (single-job builds)
+#   _ci_step=build    compiles for at most _task_timeout seconds (default 5 h, 0: no limit), then
+#                     stops so the next job can continue; writes status=running|completed to
+#                     GITHUB_OUTPUT
+#   _ci_step=all      prepares and compiles in one go, without a time limit
 #
 # _with_pgo=false builds without PGO (with it, a missing profile fails the prepare step);
-# _gha_final=true makes running out of time an error.
+# _gha_final=true makes running out of time an error. _use_remoteexec=true prepares the tree for
+# the remote compile cache, which _reapi and _reapi_address then point siso at (see
+# siso_cache_flags in scripts/shared.sh).
 set -euxo pipefail
 
 # shellcheck source=scripts/shared.sh
@@ -42,13 +45,16 @@ compile() {
 
     cd "$_src_dir"
     export SISO_PATH="${_src_dir}/third_party/siso/cipd/siso"
+    siso_cache_flags
 
     set +e
     if [ "$timeout_s" -gt 0 ]; then
         timeout -k 5m -s INT "${timeout_s}s" \
-            python3 third_party/depot_tools/autoninja.py -C out/Default chrome chromedriver
+            python3 third_party/depot_tools/autoninja.py -C out/Default "${_siso_flags[@]}" \
+            chrome chromedriver
     else
-        python3 third_party/depot_tools/autoninja.py -C out/Default chrome chromedriver
+        python3 third_party/depot_tools/autoninja.py -C out/Default "${_siso_flags[@]}" \
+            chrome chromedriver
     fi
     rc=$?
     set -e

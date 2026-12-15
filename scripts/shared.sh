@@ -273,8 +273,13 @@ write_gn_args() {
             echo "chrome_pgo_phase=0"
         fi
 
+        # The remote compile cache (see siso_cache_flags): siso's config turns every rule local
+        # unless GN logs use_remoteexec=true. With the sysroot it changes no compile flag on Linux,
+        # and it rules out a cc_wrapper.
+        if [ "${_use_remoteexec:-false}" = true ]; then
+            echo 'use_remoteexec=true'
         # Only outside Docker: the builder image has neither (see docker/build.Dockerfile).
-        if command -v sccache >/dev/null 2>&1 && env | grep -q '^SCCACHE_'; then
+        elif command -v sccache >/dev/null 2>&1 && env | grep -q '^SCCACHE_'; then
             echo 'cc_wrapper="sccache"'
         elif command -v ccache >/dev/null 2>&1; then
             echo 'cc_wrapper="ccache"'
@@ -365,8 +370,50 @@ prepare_tree() {
     write_release_info || return
 }
 
+# siso's flags for the remote compile cache, in the array _siso_flags. Only a tree generated with
+# use_remoteexec=true (_use_remoteexec=true, see write_gn_args) gets any:
+#   _reapi=read|write, _reapi_address=IP:PORT, IP the private address of the Docker bridge's
+#   gateway on the runner
+#       Cache only, against reapi-trust-proxy (.github/actions/reapi-cache-start): siso looks its
+#       remote rules (the C/C++ compiles) up there and never executes remotely, so a miss, or a hit
+#       whose blob is gone or fails its SHA-256 check, builds locally. Outputs come down when a
+#       step hits (output_local_strategy=full), which is where that fallback works. write also
+#       stores what this build compiles.
+#   neither: no cache, everything local (--offline).
+# Both get an empty -project: with use_remoteexec, autoninja takes siso's RBE project from
+# build/config/siso/.sisoenv, which Chromium's tarball sets to Google's rbe-chrome-untrusted, and
+# refuses to build with it outside Google; without a project siso doesn't look for Google
+# credentials either.
+siso_cache_flags() {
+    _siso_flags=()
+    if ! grep -qE '^use_remoteexec *= *true' "${_out_dir}/args.gn" 2>/dev/null; then
+        return 0
+    fi
+
+    _siso_flags+=(-project=)
+    case "${_reapi:-}" in
+        read|write)
+            if ! [[ "${_reapi_address:-}" =~ ^(10\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}:[0-9]+$ ]]; then
+                echo "_reapi_address must be a private IPv4 address and port, not '${_reapi_address:-}'" >&2
+                return 1
+            fi
+            _siso_flags+=(-reapi_address="${_reapi_address}" -reapi_instance=default_instance
+                          -reapi_insecure -re_exec_enable=false -output_local_strategy=full)
+            if [ "$_reapi" = write ]; then
+                _siso_flags+=(-re_cache_enable_write)
+            fi
+            ;;
+        *)
+            _siso_flags+=(--offline)
+            ;;
+    esac
+    echo "siso cache flags: ${_siso_flags[*]}"
+}
+
 build() {
     cd "${_src_dir}" || return
+    siso_cache_flags || return
     SISO_PATH="${SISO_PATH:-${_src_dir}/third_party/siso/cipd/siso}" \
-        python3 third_party/depot_tools/autoninja.py -C out/Default chrome chromedriver "$@"
+        python3 third_party/depot_tools/autoninja.py -C out/Default "${_siso_flags[@]}" \
+        chrome chromedriver "$@"
 }

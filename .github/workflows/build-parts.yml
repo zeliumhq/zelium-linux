@@ -3,6 +3,19 @@ name: Build (chained jobs)
 # A build split into jobs that each compile for up to 5 hours and hand the build tree to the next
 # one as an artifact, so it fits the 6-hour limit of GitHub-hosted jobs. A runner fast enough to
 # finish in one part skips the rest. Adapted from helium-linux's build-steps.yml.
+#
+# Who may do what (README.md, "Build cache and verifying releases"):
+# - prep and build_part_NN run the build's code (a zelium-ref may be any branch) in the builder
+#   container: contents: read, and attestations: read to check the cache's manifest. They can't
+#   sign anything, and the container sees the checkout read-only except for build/.
+# - proxy builds reapi-trust-proxy from zelium's main once, on a GitHub-hosted runner; every other
+#   job runs it only if it has the SHA-256 that proxy reported.
+# - cache_part_NN (GitHub-hosted, no build code) check, attest and publish the action-cache
+#   manifest that build_part_NN saved; attest signs the packages from the package job's
+#   checksums without ever seeing the build tree. Only these two have id-token: write and
+#   attestations: write, and only for a build of main and the pinned zelium on a GitHub-hosted
+#   runner label.
+# - cleanup deletes the run's build tree artifacts (actions: write).
 
 defaults:
   run:
@@ -26,6 +39,10 @@ on:
         required: false
         type: boolean
         default: true
+      use-cache:
+        required: false
+        type: boolean
+        default: true
     secrets:
       ZELIUM_REPO_TOKEN:
         required: false
@@ -33,22 +50,74 @@ on:
         required: false
       GPG_PASSPHRASE:
         required: false
+      ZELIUM_CACHE_ENDPOINT:
+        required: false
+      ZELIUM_CACHE_CA_CERT:
+        required: false
+      ZELIUM_CACHE_CLIENT_CERT:
+        required: false
+      ZELIUM_CACHE_CLIENT_KEY:
+        required: false
 
+# Each job asks for more where it needs it.
 permissions:
   contents: read
-  actions: write
 
 env:
   ARCH: ${{ inputs.arch }}
+  # The remote compile cache (.github/actions/reapi-cache-start). Only a build of main and of the
+  # pinned zelium on one of GitHub's own runner labels writes (the list below, again in the
+  # cache_part and attest jobs): it stores its compile results, and a cache_part job attests and
+  # publishes a manifest of them. Other builds of the pinned zelium read what main attested and
+  # store nothing; a build of a zelium-ref, whose code is anyone's, and use-cache: false build
+  # without the cache.
+  ZELIUM_CACHE: >-
+    ${{ (!inputs.use-cache || inputs.zelium-ref != '') && 'off'
+    || (github.ref == 'refs/heads/main'
+        && contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on))
+       && 'write' || 'read' }}
+  ZELIUM_CACHE_SLOT: ${{ format('linux-{0}-official{1}', inputs.arch, !inputs.pgo && '-nopgo' || '') }}
 
 jobs:
+  proxy:
+    name: Build the cache proxy
+    if: inputs.use-cache && inputs.zelium-ref == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The build goes on without the cache when this fails.
+    continue-on-error: true
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.proxy.outputs.sha256 }}
+      commit: ${{ steps.proxy.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/actions/reapi-proxy-build/
+            /.github/actions/upload-artifact/
+            /.github/scripts/reapi-cache.sh
+            /scripts/retry.sh
+          sparse-checkout-cone-mode: false
+
+      - uses: ./.github/actions/reapi-proxy-build
+        id: proxy
+        with:
+          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
+
   prep:
     name: Prepare the tree
     runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
     timeout-minutes: 360
+    permissions:
+      contents: read
     steps:
       - name: Clone repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Check out zelium
         uses: ./.github/actions/sources
@@ -75,154 +144,803 @@ jobs:
         with:
           step: prepare
           pgo: ${{ inputs.pgo }}
+          cache: ${{ env.ZELIUM_CACHE }}
 
   build_part_01:
     name: Build, part 1
     runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
     timeout-minutes: 360
-    needs: prep
+    needs: [prep, proxy]
+    if: ${{ !cancelled() && needs.prep.result == 'success' }}
+    permissions:
+      contents: read
+      attestations: read
     outputs:
       status: ${{ steps.build.outputs.status }}
+      manifest: ${{ steps.build.outputs.manifest }}
+      manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/build
         id: build
+        with:
+          part: "01"
+          cache: ${{ env.ZELIUM_CACHE }}
+          cache-slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
+          proxy-commit: ${{ needs.proxy.outputs.commit }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+
+  # cache_part_NN: the only jobs that sign the cache's manifests. GitHub-hosted, no build code (a
+  # sparse checkout of the CI scripts), and only when this is a write build (ZELIUM_CACHE, spelled
+  # out: env isn't available to a job's if): main, the pinned zelium, a GitHub-hosted label.
+  cache_part_01:
+    name: Publish the cache manifest, part 1
+    needs: [proxy, build_part_01]
+    if: >-
+      ${{ !cancelled() && needs.build_part_01.outputs.manifest == 'true'
+      && needs.proxy.outputs.sha256 != '' && inputs.use-cache && inputs.zelium-ref == ''
+      && github.ref == 'refs/heads/main'
+      && contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/actions/reapi-cache-publish/
+            /.github/actions/download-artifact/
+            /.github/scripts/reapi-cache.sh
+            /scripts/retry.sh
+          sparse-checkout-cone-mode: false
+      - uses: ./.github/actions/reapi-cache-publish
+        with:
+          mode: ${{ env.ZELIUM_CACHE }}
+          part: "01"
+          slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
+          manifest-sha256: ${{ needs.build_part_01.outputs.manifest-sha256 }}
+          endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
 
   build_part_02:
     name: Build, part 2
     runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
     timeout-minutes: 360
-    if: needs.build_part_01.outputs.status == 'running'
-    needs: build_part_01
+    # After the part before's cache_part job, so that this part starts from the manifest it
+    # published. That job failing (or skipped) doesn't stop the chain.
+    needs: [proxy, build_part_01, cache_part_01]
+    if: >-
+      ${{ !cancelled() && needs.build_part_01.result == 'success'
+      && needs.build_part_01.outputs.status == 'running' }}
+    permissions:
+      contents: read
+      attestations: read
     outputs:
       status: ${{ steps.build.outputs.status }}
+      manifest: ${{ steps.build.outputs.manifest }}
+      manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/build
         id: build
+        with:
+          part: "02"
+          cache: ${{ env.ZELIUM_CACHE }}
+          cache-slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
+          proxy-commit: ${{ needs.proxy.outputs.commit }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+
+  cache_part_02:
+    name: Publish the cache manifest, part 2
+    needs: [proxy, build_part_02]
+    if: >-
+      ${{ !cancelled() && needs.build_part_02.outputs.manifest == 'true'
+      && needs.proxy.outputs.sha256 != '' && inputs.use-cache && inputs.zelium-ref == ''
+      && github.ref == 'refs/heads/main'
+      && contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/actions/reapi-cache-publish/
+            /.github/actions/download-artifact/
+            /.github/scripts/reapi-cache.sh
+            /scripts/retry.sh
+          sparse-checkout-cone-mode: false
+      - uses: ./.github/actions/reapi-cache-publish
+        with:
+          mode: ${{ env.ZELIUM_CACHE }}
+          part: "02"
+          slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
+          manifest-sha256: ${{ needs.build_part_02.outputs.manifest-sha256 }}
+          endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
 
   build_part_03:
     name: Build, part 3
     runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
     timeout-minutes: 360
-    if: needs.build_part_02.outputs.status == 'running'
-    needs: build_part_02
+    # After the part before's cache_part job, so that this part starts from the manifest it
+    # published. That job failing (or skipped) doesn't stop the chain.
+    needs: [proxy, build_part_02, cache_part_02]
+    if: >-
+      ${{ !cancelled() && needs.build_part_02.result == 'success'
+      && needs.build_part_02.outputs.status == 'running' }}
+    permissions:
+      contents: read
+      attestations: read
     outputs:
       status: ${{ steps.build.outputs.status }}
+      manifest: ${{ steps.build.outputs.manifest }}
+      manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/build
         id: build
+        with:
+          part: "03"
+          cache: ${{ env.ZELIUM_CACHE }}
+          cache-slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
+          proxy-commit: ${{ needs.proxy.outputs.commit }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+
+  cache_part_03:
+    name: Publish the cache manifest, part 3
+    needs: [proxy, build_part_03]
+    if: >-
+      ${{ !cancelled() && needs.build_part_03.outputs.manifest == 'true'
+      && needs.proxy.outputs.sha256 != '' && inputs.use-cache && inputs.zelium-ref == ''
+      && github.ref == 'refs/heads/main'
+      && contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/actions/reapi-cache-publish/
+            /.github/actions/download-artifact/
+            /.github/scripts/reapi-cache.sh
+            /scripts/retry.sh
+          sparse-checkout-cone-mode: false
+      - uses: ./.github/actions/reapi-cache-publish
+        with:
+          mode: ${{ env.ZELIUM_CACHE }}
+          part: "03"
+          slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
+          manifest-sha256: ${{ needs.build_part_03.outputs.manifest-sha256 }}
+          endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
 
   build_part_04:
     name: Build, part 4
     runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
     timeout-minutes: 360
-    if: needs.build_part_03.outputs.status == 'running'
-    needs: build_part_03
+    # After the part before's cache_part job, so that this part starts from the manifest it
+    # published. That job failing (or skipped) doesn't stop the chain.
+    needs: [proxy, build_part_03, cache_part_03]
+    if: >-
+      ${{ !cancelled() && needs.build_part_03.result == 'success'
+      && needs.build_part_03.outputs.status == 'running' }}
+    permissions:
+      contents: read
+      attestations: read
     outputs:
       status: ${{ steps.build.outputs.status }}
+      manifest: ${{ steps.build.outputs.manifest }}
+      manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/build
         id: build
+        with:
+          part: "04"
+          cache: ${{ env.ZELIUM_CACHE }}
+          cache-slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
+          proxy-commit: ${{ needs.proxy.outputs.commit }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+
+  cache_part_04:
+    name: Publish the cache manifest, part 4
+    needs: [proxy, build_part_04]
+    if: >-
+      ${{ !cancelled() && needs.build_part_04.outputs.manifest == 'true'
+      && needs.proxy.outputs.sha256 != '' && inputs.use-cache && inputs.zelium-ref == ''
+      && github.ref == 'refs/heads/main'
+      && contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/actions/reapi-cache-publish/
+            /.github/actions/download-artifact/
+            /.github/scripts/reapi-cache.sh
+            /scripts/retry.sh
+          sparse-checkout-cone-mode: false
+      - uses: ./.github/actions/reapi-cache-publish
+        with:
+          mode: ${{ env.ZELIUM_CACHE }}
+          part: "04"
+          slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
+          manifest-sha256: ${{ needs.build_part_04.outputs.manifest-sha256 }}
+          endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
 
   build_part_05:
     name: Build, part 5
     runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
     timeout-minutes: 360
-    if: needs.build_part_04.outputs.status == 'running'
-    needs: build_part_04
+    # After the part before's cache_part job, so that this part starts from the manifest it
+    # published. That job failing (or skipped) doesn't stop the chain.
+    needs: [proxy, build_part_04, cache_part_04]
+    if: >-
+      ${{ !cancelled() && needs.build_part_04.result == 'success'
+      && needs.build_part_04.outputs.status == 'running' }}
+    permissions:
+      contents: read
+      attestations: read
     outputs:
       status: ${{ steps.build.outputs.status }}
+      manifest: ${{ steps.build.outputs.manifest }}
+      manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/build
         id: build
+        with:
+          part: "05"
+          cache: ${{ env.ZELIUM_CACHE }}
+          cache-slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
+          proxy-commit: ${{ needs.proxy.outputs.commit }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+
+  cache_part_05:
+    name: Publish the cache manifest, part 5
+    needs: [proxy, build_part_05]
+    if: >-
+      ${{ !cancelled() && needs.build_part_05.outputs.manifest == 'true'
+      && needs.proxy.outputs.sha256 != '' && inputs.use-cache && inputs.zelium-ref == ''
+      && github.ref == 'refs/heads/main'
+      && contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/actions/reapi-cache-publish/
+            /.github/actions/download-artifact/
+            /.github/scripts/reapi-cache.sh
+            /scripts/retry.sh
+          sparse-checkout-cone-mode: false
+      - uses: ./.github/actions/reapi-cache-publish
+        with:
+          mode: ${{ env.ZELIUM_CACHE }}
+          part: "05"
+          slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
+          manifest-sha256: ${{ needs.build_part_05.outputs.manifest-sha256 }}
+          endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
 
   build_part_06:
     name: Build, part 6
     runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
     timeout-minutes: 360
-    if: needs.build_part_05.outputs.status == 'running'
-    needs: build_part_05
+    # After the part before's cache_part job, so that this part starts from the manifest it
+    # published. That job failing (or skipped) doesn't stop the chain.
+    needs: [proxy, build_part_05, cache_part_05]
+    if: >-
+      ${{ !cancelled() && needs.build_part_05.result == 'success'
+      && needs.build_part_05.outputs.status == 'running' }}
+    permissions:
+      contents: read
+      attestations: read
     outputs:
       status: ${{ steps.build.outputs.status }}
+      manifest: ${{ steps.build.outputs.manifest }}
+      manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/build
         id: build
+        with:
+          part: "06"
+          cache: ${{ env.ZELIUM_CACHE }}
+          cache-slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
+          proxy-commit: ${{ needs.proxy.outputs.commit }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+
+  cache_part_06:
+    name: Publish the cache manifest, part 6
+    needs: [proxy, build_part_06]
+    if: >-
+      ${{ !cancelled() && needs.build_part_06.outputs.manifest == 'true'
+      && needs.proxy.outputs.sha256 != '' && inputs.use-cache && inputs.zelium-ref == ''
+      && github.ref == 'refs/heads/main'
+      && contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/actions/reapi-cache-publish/
+            /.github/actions/download-artifact/
+            /.github/scripts/reapi-cache.sh
+            /scripts/retry.sh
+          sparse-checkout-cone-mode: false
+      - uses: ./.github/actions/reapi-cache-publish
+        with:
+          mode: ${{ env.ZELIUM_CACHE }}
+          part: "06"
+          slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
+          manifest-sha256: ${{ needs.build_part_06.outputs.manifest-sha256 }}
+          endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
 
   build_part_07:
     name: Build, part 7
     runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
     timeout-minutes: 360
-    if: needs.build_part_06.outputs.status == 'running'
-    needs: build_part_06
+    # After the part before's cache_part job, so that this part starts from the manifest it
+    # published. That job failing (or skipped) doesn't stop the chain.
+    needs: [proxy, build_part_06, cache_part_06]
+    if: >-
+      ${{ !cancelled() && needs.build_part_06.result == 'success'
+      && needs.build_part_06.outputs.status == 'running' }}
+    permissions:
+      contents: read
+      attestations: read
     outputs:
       status: ${{ steps.build.outputs.status }}
+      manifest: ${{ steps.build.outputs.manifest }}
+      manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/build
         id: build
+        with:
+          part: "07"
+          cache: ${{ env.ZELIUM_CACHE }}
+          cache-slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
+          proxy-commit: ${{ needs.proxy.outputs.commit }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+
+  cache_part_07:
+    name: Publish the cache manifest, part 7
+    needs: [proxy, build_part_07]
+    if: >-
+      ${{ !cancelled() && needs.build_part_07.outputs.manifest == 'true'
+      && needs.proxy.outputs.sha256 != '' && inputs.use-cache && inputs.zelium-ref == ''
+      && github.ref == 'refs/heads/main'
+      && contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/actions/reapi-cache-publish/
+            /.github/actions/download-artifact/
+            /.github/scripts/reapi-cache.sh
+            /scripts/retry.sh
+          sparse-checkout-cone-mode: false
+      - uses: ./.github/actions/reapi-cache-publish
+        with:
+          mode: ${{ env.ZELIUM_CACHE }}
+          part: "07"
+          slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
+          manifest-sha256: ${{ needs.build_part_07.outputs.manifest-sha256 }}
+          endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
 
   build_part_08:
     name: Build, part 8
     runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
     timeout-minutes: 360
-    if: needs.build_part_07.outputs.status == 'running'
-    needs: build_part_07
+    # After the part before's cache_part job, so that this part starts from the manifest it
+    # published. That job failing (or skipped) doesn't stop the chain.
+    needs: [proxy, build_part_07, cache_part_07]
+    if: >-
+      ${{ !cancelled() && needs.build_part_07.result == 'success'
+      && needs.build_part_07.outputs.status == 'running' }}
+    permissions:
+      contents: read
+      attestations: read
     outputs:
       status: ${{ steps.build.outputs.status }}
+      manifest: ${{ steps.build.outputs.manifest }}
+      manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/build
         id: build
+        with:
+          part: "08"
+          cache: ${{ env.ZELIUM_CACHE }}
+          cache-slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
+          proxy-commit: ${{ needs.proxy.outputs.commit }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+
+  cache_part_08:
+    name: Publish the cache manifest, part 8
+    needs: [proxy, build_part_08]
+    if: >-
+      ${{ !cancelled() && needs.build_part_08.outputs.manifest == 'true'
+      && needs.proxy.outputs.sha256 != '' && inputs.use-cache && inputs.zelium-ref == ''
+      && github.ref == 'refs/heads/main'
+      && contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/actions/reapi-cache-publish/
+            /.github/actions/download-artifact/
+            /.github/scripts/reapi-cache.sh
+            /scripts/retry.sh
+          sparse-checkout-cone-mode: false
+      - uses: ./.github/actions/reapi-cache-publish
+        with:
+          mode: ${{ env.ZELIUM_CACHE }}
+          part: "08"
+          slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
+          manifest-sha256: ${{ needs.build_part_08.outputs.manifest-sha256 }}
+          endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
 
   build_part_09:
     name: Build, part 9
     runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
     timeout-minutes: 360
-    if: needs.build_part_08.outputs.status == 'running'
-    needs: build_part_08
+    # After the part before's cache_part job, so that this part starts from the manifest it
+    # published. That job failing (or skipped) doesn't stop the chain.
+    needs: [proxy, build_part_08, cache_part_08]
+    if: >-
+      ${{ !cancelled() && needs.build_part_08.result == 'success'
+      && needs.build_part_08.outputs.status == 'running' }}
+    permissions:
+      contents: read
+      attestations: read
     outputs:
       status: ${{ steps.build.outputs.status }}
+      manifest: ${{ steps.build.outputs.manifest }}
+      manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/build
         id: build
+        with:
+          part: "09"
+          cache: ${{ env.ZELIUM_CACHE }}
+          cache-slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
+          proxy-commit: ${{ needs.proxy.outputs.commit }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+
+  cache_part_09:
+    name: Publish the cache manifest, part 9
+    needs: [proxy, build_part_09]
+    if: >-
+      ${{ !cancelled() && needs.build_part_09.outputs.manifest == 'true'
+      && needs.proxy.outputs.sha256 != '' && inputs.use-cache && inputs.zelium-ref == ''
+      && github.ref == 'refs/heads/main'
+      && contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/actions/reapi-cache-publish/
+            /.github/actions/download-artifact/
+            /.github/scripts/reapi-cache.sh
+            /scripts/retry.sh
+          sparse-checkout-cone-mode: false
+      - uses: ./.github/actions/reapi-cache-publish
+        with:
+          mode: ${{ env.ZELIUM_CACHE }}
+          part: "09"
+          slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
+          manifest-sha256: ${{ needs.build_part_09.outputs.manifest-sha256 }}
+          endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
 
   build_part_10:
     name: Build, part 10
     runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
     timeout-minutes: 360
-    if: needs.build_part_09.outputs.status == 'running'
-    needs: build_part_09
+    # After the part before's cache_part job, so that this part starts from the manifest it
+    # published. That job failing (or skipped) doesn't stop the chain.
+    needs: [proxy, build_part_09, cache_part_09]
+    if: >-
+      ${{ !cancelled() && needs.build_part_09.result == 'success'
+      && needs.build_part_09.outputs.status == 'running' }}
+    permissions:
+      contents: read
+      attestations: read
+    outputs:
+      status: ${{ steps.build.outputs.status }}
+      manifest: ${{ steps.build.outputs.manifest }}
+      manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/build
         id: build
-        with: { final: true }
+        with:
+          final: true
+          part: "10"
+          cache: ${{ env.ZELIUM_CACHE }}
+          cache-slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
+          proxy-commit: ${{ needs.proxy.outputs.commit }}
+          cache-endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          cache-ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          cache-client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          cache-client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
 
+  cache_part_10:
+    name: Publish the cache manifest, part 10
+    needs: [proxy, build_part_10]
+    if: >-
+      ${{ !cancelled() && needs.build_part_10.outputs.manifest == 'true'
+      && needs.proxy.outputs.sha256 != '' && inputs.use-cache && inputs.zelium-ref == ''
+      && github.ref == 'refs/heads/main'
+      && contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/actions/reapi-cache-publish/
+            /.github/actions/download-artifact/
+            /.github/scripts/reapi-cache.sh
+            /scripts/retry.sh
+          sparse-checkout-cone-mode: false
+      - uses: ./.github/actions/reapi-cache-publish
+        with:
+          mode: ${{ env.ZELIUM_CACHE }}
+          part: "10"
+          slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
+          manifest-sha256: ${{ needs.build_part_10.outputs.manifest-sha256 }}
+          endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+
+  # The part that completed the build succeeded, and none failed.
   package:
     name: Package
     runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
     timeout-minutes: 120
-    if: ${{ !cancelled() && !failure()
-            && contains(fromJSON('["success", "skipped"]'),
-                        needs.build_part_10.result) }}
-    needs: build_part_10
+    needs: [build_part_01, build_part_02, build_part_03, build_part_04, build_part_05, build_part_06, build_part_07, build_part_08, build_part_09, build_part_10]
+    if: >-
+      ${{ !cancelled() && !contains(needs.*.result, 'failure')
+      && contains(needs.*.outputs.status, 'completed') }}
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      checksums: ${{ steps.package.outputs.checksums }}
     steps:
       - uses: actions/checkout@v4
-
-      - uses: ./.github/actions/package
         with:
-          gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
-          gpg-passphrase: ${{ secrets.GPG_PASSPHRASE }}
+          persist-credentials: false
 
-      # Only once packaging worked: until then "Re-run failed jobs" can package the tree again.
+      # Only GitHub-hosted builds of the pinned zelium receive GPG signing keys (matching attest).
+      - uses: ./.github/actions/package
+        id: package
+        with:
+          gpg-private-key: >-
+            ${{ inputs.zelium-ref == '' &&
+            contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) &&
+            secrets.GPG_PRIVATE_KEY || '' }}
+          gpg-passphrase: >-
+            ${{ inputs.zelium-ref == '' &&
+            contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) &&
+            secrets.GPG_PASSPHRASE || '' }}
+
+  # SLSA build provenance of the packages (README.md; the release job verifies it), signed through
+  # Sigstore with this job's identity: build-parts.yml on its ref, GitHub-hosted. It attests the
+  # digests the package job reported and never sees the build tree or the packages themselves; a
+  # file swapped in the artifacts afterwards no longer matches. Only for a build of the pinned
+  # zelium on a GitHub-hosted label, the only kind the release job takes.
+  attest:
+    name: Attest the packages
+    needs: package
+    if: >-
+      ${{ !cancelled() && needs.package.result == 'success' && inputs.zelium-ref == ''
+      && contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check the checksums
+        env:
+          CHECKSUMS: ${{ needs.package.outputs.checksums }}
+        run: |
+          printf '%s\n' "$CHECKSUMS" | sed '/^$/d' > "${RUNNER_TEMP}/checksums.txt"
+          cat "${RUNNER_TEMP}/checksums.txt"
+          if grep -qvE '^[0-9a-f]{64}  zelium-[A-Za-z0-9._+-]+$' "${RUNNER_TEMP}/checksums.txt" \
+              || [ "$(wc -l < "${RUNNER_TEMP}/checksums.txt")" -lt 5 ]; then
+            echo "::error::the package job's checksums are not those of its five files"
+            exit 1
+          fi
+
+      - name: Attest the packages
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-checksums: ${{ runner.temp }}/checksums.txt
+
+  # Only once packaging worked: until then "Re-run failed jobs" can package the tree again.
+  cleanup:
+    name: Delete the build tree
+    needs: package
+    if: ${{ !cancelled() && needs.package.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/scripts/delete-artifacts.sh
+          sparse-checkout-cone-mode: false
+
       - name: Delete the build tree and builder image artifacts
-        if: success()
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash ./.github/scripts/delete-artifacts.sh "build-cache-${ARCH}" "docker-image-${ARCH}"
