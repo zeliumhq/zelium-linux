@@ -7,7 +7,8 @@
 #      and its version numbers in chrome/VERSION
 #   3. zelium: its patches/series, strictly (patch --fuzz=0), and its chromium/ files, the way
 #      zelium's scripts/remote.sh applies them to its development builds
-#   4. Helium's domain substitution and translations
+#   4. Helium's domain substitution, then the translations: Helium's and zelium's own through
+#      zelium's scripts/apply_i18n.py, or Helium's i18n_apply.py for a zelium without it
 #   5. GN args: Helium's flags.gn, helium-linux's flags.linux.gn, then flags.zelium.gn
 #
 # zelium's patches are written against Chromium's text, so they go in before the domain
@@ -168,9 +169,19 @@ apply_domsub() {
     fi
 }
 
-helium_translations() {
+# Helium's translations and zelium's own, into the tree's .xtb files. A zelium with
+# scripts/apply_i18n.py (its docs/translations.md) needs that script: its zelium_strings.grd names
+# resources/zelium_strings_<lang>.xtb files that only apply_i18n.py writes, and it files Helium's
+# translations under the fingerprints of the tree's own English, which keeps "Chromium". It reads
+# Helium's from zelium/helium-linux/helium-chromium (${_main_repo}) and writes to the tree only.
+# An older zelium gets Helium's i18n_apply.py, as before.
+apply_translations() {
     if [ ! -f "${_src_dir}/.translations.stamp" ]; then
-        python3 "${_main_repo}/utils/i18n_apply.py" -t "${_src_dir}" || return
+        if [ -f "${_zelium_dir}/scripts/apply_i18n.py" ]; then
+            python3 "${_zelium_dir}/scripts/apply_i18n.py" --tree "${_src_dir}" || return
+        else
+            python3 "${_main_repo}/utils/i18n_apply.py" -t "${_src_dir}" || return
+        fi
         touch "${_src_dir}/.translations.stamp"
     fi
 }
@@ -363,7 +374,7 @@ prepare_tree() {
     helium_version || return
     zelium_patches || return
     apply_domsub || return
-    helium_translations || return
+    apply_translations || return
     fetch_pgo_profile "$with_pgo" || return
     write_gn_args || return
     gn_gen || return

@@ -17,7 +17,8 @@ follows closely.
    `chrome/VERSION`
 3. zelium's `patches/series` (`--fuzz=0`, checked first by `check_patches.py`), then zelium's
    `chromium/` overlay
-4. Domain substitution and Helium's translations
+4. Domain substitution, then Helium's and zelium's translations through zelium's
+   `scripts/apply_i18n.py` (Helium's `i18n_apply.py` for an older zelium without it)
 5. The PGO profile: Helium's for the architecture (`linux-x86_64`, `linux-arm64`), else Google's
    that `chrome/build/linux.pgo.txt` names (right after a Chromium update Helium hasn't trained
    yet). With neither the build fails; `--no-pgo` / the `pgo` input builds without PGO
