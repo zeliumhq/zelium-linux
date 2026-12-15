@@ -1,3 +1,6 @@
+# What scripts/package.sh takes from out/Default, besides locales/*.pak: one file or directory a
+# line. Helium's list without xdg-mime and xdg-settings, which Chromium 159 no longer builds
+# (third_party/xdg-utils is gone and Chrome runs the system's; the .deb recommends xdg-utils).
 helium
 chrome_100_percent.pak
 chrome_200_percent.pak
@@ -15,5 +18,3 @@ product_logo_256.png
 resources.pak
 v8_context_snapshot.bin
 vk_swiftshader_icd.json
-xdg-mime
-xdg-settings

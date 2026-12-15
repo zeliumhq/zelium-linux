@@ -1,0 +1,168 @@
+name: Package a finished build
+
+# Packages the build tree that a run of build.yml left behind, its build-cache-<arch> artifact,
+# without compiling anything: for a chained build whose parts finished but whose package job
+# failed. Run it with the run's ID (the number in its URL) before the artifact expires, a day
+# after the last part. It runs this ref's packaging (.github/actions/package, the same as
+# build-parts.yml's package job) and leaves the source run's artifact alone.
+#
+# Its packages are signed (GPG, when the key is set), attested and can be released only when
+# check-build-run.sh finds the run to be one that build.yml itself would release: build.yml on
+# main, at a commit of main, every job on a GitHub-hosted runner of the labels build-parts.yml
+# signs on, and the pinned zelium; and this workflow runs on main. The release then verifies
+# repackage.yml's attestations instead of build-parts.yml's.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: "ID of the build.yml run to package (the number in its URL)"
+        required: true
+        type: string
+      arch:
+        description: "Which of its build trees"
+        type: choice
+        options: [x86_64, arm64]
+        default: x86_64
+      do-release:
+        description: "Create a GitHub release from the packages (only for runs build.yml would release)"
+        type: boolean
+        default: false
+      prerelease:
+        description: "Mark the release as a pre-release"
+        type: boolean
+        default: true
+
+# Every job asks for its own.
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  ARCH: ${{ inputs.arch }}
+
+# One packaging of a build tree at a time: the release's tag is its version.
+concurrency:
+  group: repackage-${{ inputs.run-id }}-${{ inputs.arch }}
+  cancel-in-progress: false
+
+jobs:
+  source:
+    name: Check the build run
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      head-sha: ${{ steps.check.outputs.head-sha }}
+      trusted: ${{ steps.check.outputs.trusted }}
+    steps:
+      # The history, to check that the run's commit is one of main.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check the build run
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run-id }}
+          DO_RELEASE: ${{ inputs.do-release }}
+        run: bash ./.github/scripts/check-build-run.sh "$RUN_ID"
+
+  package:
+    name: Package
+    needs: source
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      # build-cache-<arch> of the other run
+      actions: read
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      checksums: ${{ steps.package.outputs.checksums }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/package
+        id: package
+        with:
+          run-id: ${{ inputs.run-id }}
+          github-token: ${{ github.token }}
+          gpg-private-key: ${{ needs.source.outputs.trusted == 'true' && secrets.GPG_PRIVATE_KEY || '' }}
+          gpg-passphrase: ${{ needs.source.outputs.trusted == 'true' && secrets.GPG_PASSPHRASE || '' }}
+
+      # The tree's release info names the commit of this repository it was prepared from: the run's.
+      - name: Check that the tree is the run's
+        env:
+          HEAD_SHA: ${{ needs.source.outputs.head-sha }}
+          RUN_ID: ${{ inputs.run-id }}
+        run: |
+          # shellcheck source=scripts/release-env.sh
+          . scripts/release-env.sh
+          read_release_env build/release.env
+          if [ "$ZELIUM_LINUX_COMMIT" != "$HEAD_SHA" ]; then
+            echo "::error::the build tree was prepared at ${ZELIUM_LINUX_COMMIT}, but run ${RUN_ID} built ${HEAD_SHA}"
+            exit 1
+          fi
+          echo "build tree of ${HEAD_SHA}: zelium ${ZELIUM_VERSION} (${ZELIUM_COMMIT}), pinned: ${ZELIUM_PINNED}"
+
+  # As build-parts.yml's attest job: signs the digests the package job reported, without the tree.
+  attest:
+    name: Attest the packages
+    needs: [source, package]
+    if: ${{ !cancelled() && needs.package.result == 'success' && needs.source.outputs.trusted == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check the checksums
+        env:
+          CHECKSUMS: ${{ needs.package.outputs.checksums }}
+        run: |
+          printf '%s\n' "$CHECKSUMS" | sed '/^$/d' > "${RUNNER_TEMP}/checksums.txt"
+          cat "${RUNNER_TEMP}/checksums.txt"
+          if grep -qvE '^[0-9a-f]{64}  zelium-[A-Za-z0-9._+-]+$' "${RUNNER_TEMP}/checksums.txt" \
+              || [ "$(wc -l < "${RUNNER_TEMP}/checksums.txt")" -lt 5 ]; then
+            echo "::error::the package job's checksums are not those of its five files"
+            exit 1
+          fi
+
+      - name: Attest the packages
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-checksums: ${{ runner.temp }}/checksums.txt
+
+  release:
+    name: Create release
+    needs: [source, package, attest]
+    if: >-
+      ${{ !cancelled() && inputs.do-release && needs.source.outputs.trusted == 'true'
+      && needs.attest.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # gh attestation verify of every file before it is published
+      attestations: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: ./.github/actions/release
+        with:
+          token: ${{ github.token }}
+          prerelease: ${{ inputs.prerelease }}
+          signer-workflow: repackage.yml
+          build-run-id: ${{ inputs.run-id }}

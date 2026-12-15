@@ -46,15 +46,39 @@ if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
     _signing=true
 fi
 
+_runtime_files=()
+while read -r file; do
+    case "$file" in
+        ''|'#'*) continue ;;
+    esac
+    _runtime_files+=("$file")
+done < "$_root_dir/package/runtime-files.txt"
+
+# Everything the packages take from the build, checked before anything is copied: a build that
+# lacks some of it fails here once, naming all of it.
+_missing=()
+for file in "${_runtime_files[@]}"; do
+    if [ ! -e "$_out_dir/$file" ] || [ -L "$_out_dir/$file" ]; then
+        _missing+=("$file")
+    fi
+done
+if ! compgen -G "$_out_dir/locales/*.pak" >/dev/null; then
+    _missing+=("locales/*.pak")
+fi
+if [ ${#_missing[@]} -gt 0 ]; then
+    echo "error: not in $_out_dir (or a link):" >&2
+    printf '  %s\n' "${_missing[@]}" >&2
+    exit 1
+fi
+
 echo "copying release files and creating $_tarball_name.tar.xz"
 
 rm -rf "$_tarball_dir"
 mkdir -p "$_tarball_dir"
 
-while read -r file; do
-    [ -n "$file" ] || continue
+for file in "${_runtime_files[@]}"; do
     cp -r "$_out_dir/$file" "$_tarball_dir/"
-done < "$_root_dir/package/runtime-files.txt"
+done
 
 mkdir -p "$_tarball_dir/locales"
 cp "$_out_dir/locales/"*.pak "$_tarball_dir/locales/"

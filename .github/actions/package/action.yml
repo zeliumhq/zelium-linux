@@ -9,6 +9,16 @@ inputs:
     description: "If 'true', take the build tree from the build-cache artifact (chained builds)"
     required: false
     default: "true"
+  run-id:
+    description: >-
+      With from-cache, take build-cache from this other run of build.yml instead of this run
+      (repackage.yml); needs github-token
+    required: false
+    default: ""
+  github-token:
+    description: "A token with actions: read on this repository, for run-id"
+    required: false
+    default: ""
   gpg-private-key:
     description: "ASCII-armored GPG private key; without it nothing is signed"
     required: false
@@ -61,6 +71,8 @@ runs:
       with:
         name: build-cache-${{ env.ARCH }}
         path: .github/cache/
+        run-id: ${{ inputs.run-id }}
+        github-token: ${{ inputs.github-token }}
 
     - name: Import build cache
       if: ${{ inputs.from-cache == 'true' }}

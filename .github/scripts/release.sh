@@ -8,8 +8,9 @@
 # AppImages, tarballs and .debs. The tag is zelium's version, such as 0.23.0.1-z1, on the commit
 # of this repository that was built. Every file must carry the build provenance that
 # build-parts.yml's attest job signed in this run, on a GitHub-hosted runner (gh attestation
-# verify). Needs GH_TOKEN with contents: write and attestations: read, and the repository's
-# history and tags (actions/checkout with fetch-depth: 0).
+# verify); SIGNER_WORKFLOW=repackage.yml for the packages of repackage.yml, which packaged the tree
+# of build run BUILD_RUN_ID again. Needs GH_TOKEN with contents: write and attestations: read, and
+# the repository's history and tags (actions/checkout with fetch-depth: 0).
 set -euo pipefail
 
 # shellcheck source=scripts/retry.sh
@@ -19,6 +20,17 @@ set -euo pipefail
 
 info_dir="$1"
 files_dir="$2"
+
+signer="${SIGNER_WORKFLOW:-build-parts.yml}"
+case "$signer" in
+    build-parts.yml|repackage.yml) ;;
+    *) echo "::error::SIGNER_WORKFLOW is ${signer}, not build-parts.yml or repackage.yml"; exit 1 ;;
+esac
+build_run_id="${BUILD_RUN_ID:-}"
+if [ "$signer" = repackage.yml ] && ! [[ "$build_run_id" =~ ^[0-9]+$ ]]; then
+    echo "::error::repackage.yml's packages need BUILD_RUN_ID, the run that built them"
+    exit 1
+fi
 
 shopt -s nullglob
 infos=("$info_dir"/*.env)
@@ -61,12 +73,12 @@ if [ ${#files[@]} -eq 0 ]; then
     exit 1
 fi
 
-# What gets published is what the package jobs of this run built and build-parts.yml's attest job
-# signed: provenance from this repository's build-parts.yml, this ref and this commit, made on a
-# GitHub-hosted runner, so a file swapped or added on its way through the artifacts stops the
-# release, and so does one attested by any other workflow (build-single.yml attests nothing).
-# Detached signatures (.asc) carry none and need none.
-signer_workflow="${GITHUB_REPOSITORY}/.github/workflows/build-parts.yml@${GITHUB_REF}"
+# What gets published is what the package jobs of this run built and build-parts.yml's (or
+# repackage.yml's) attest job signed: provenance from this repository's workflow, this ref and this
+# commit, made on a GitHub-hosted runner, so a file swapped or added on its way through the
+# artifacts stops the release, and so does one attested by any other workflow (build-single.yml
+# attests nothing). Detached signatures (.asc) carry none and need none.
+signer_workflow="${GITHUB_REPOSITORY}/.github/workflows/${signer}@${GITHUB_REF}"
 verify_attestation() {
     gh attestation verify "$1" --repo "$GITHUB_REPOSITORY" \
         --signer-workflow "$signer_workflow" --deny-self-hosted-runners \
@@ -157,7 +169,12 @@ done
     echo "digests, and only cache entries attested by this repository's \`main\` were used: see"
     echo "[the README](https://github.com/${GITHUB_REPOSITORY}#build-cache-and-verifying-releases)."
     echo
-    echo "Built by [this run](${run_url})."
+    if [ -n "$build_run_id" ]; then
+        echo "Compiled by [run ${build_run_id}](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${build_run_id}),"
+        echo "packaged and attested by [this run](${run_url}) (\`${signer}\`)."
+    else
+        echo "Built by [this run](${run_url})."
+    fi
 } | tee release-notes.md
 
 args=(--title "Zelium ${ZELIUM_VERSION}" --notes-file release-notes.md --target "${GITHUB_SHA}")

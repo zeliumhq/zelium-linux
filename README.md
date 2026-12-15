@@ -48,6 +48,7 @@ otherwise (`bump.yml` does this). A build of a zelium commit other than the pinn
 | `build.yml` | The build. Run by hand: architecture, runner, mode, PGO, remote cache, release or not |
 | `build-parts.yml` | Called by `build.yml`: a prepare job, ten chained build jobs of up to 5 h, a package job, and the jobs that sign (below) |
 | `build-single.yml` | Called by `build.yml`: one job that prepares, builds and packages, for self-hosted runners; never released |
+| `repackage.yml` | Packages the build tree a `build.yml` run left behind (its `build-cache-<arch>`) without compiling: [below](#packaging-a-finished-build-again) |
 | `verify.yml` | Prepares the tree without compiling (about 30 min), on pull requests and after `bump.yml` |
 | `bump.yml` | Moves `zelium` to the newest commit of a branch, bumps `revision.txt`, opens a PR |
 
@@ -65,6 +66,22 @@ the architectures are inputs of `build.yml`:
 - `do-release`: publish a GitHub release when every architecture built, in `parts` mode on
   `ubuntu-latest`, `ubuntu-24.04` or `ubuntu-22.04` (the only builds whose packages are attested).
   The tag is the version, so bump `revision.txt` before building the same zelium commit again.
+
+### Packaging a finished build again
+
+When the parts of a chained build finished but its package job failed, `repackage.yml` packages
+the tree with the packaging of the ref it runs on, in about 15 minutes instead of a new build.
+Its inputs: `run-id` (the number in the build run's URL), `arch`, `do-release`, `prerelease`.
+The tree is the run's `build-cache-<arch>` artifact, which expires a day after the last part, so
+run it before then; `repackage.yml` leaves the artifact where it is.
+
+The packages are signed, attested and releasable only for a run that `build.yml` would release
+itself (`check-build-run.sh`): `build.yml` started on `main` at a commit of `main`, every job on a
+GitHub-hosted `ubuntu-latest`, `ubuntu-24.04` or `ubuntu-22.04` runner, the pinned zelium (an empty
+`zelium-ref`, as the runner logged the run's inputs before the prepare job's first step), and
+`repackage.yml` running on `main`. Anything else is packaged without a signature or provenance,
+and `do-release` stops it before packaging. The attestations name `repackage.yml` instead of
+`build-parts.yml`, and so does the release's check.
 
 ## Setting up the repository
 
@@ -180,9 +197,10 @@ checked. `use-cache: false` in `build.yml` builds without any of it.
 Every package of a release carries build provenance (SLSA v1): the `attest` job of
 `build-parts.yml`, GitHub-hosted, signs the digests the package job reported without ever seeing
 the build tree, and the release job publishes only files whose attestation names this workflow,
-ref and commit and a GitHub-hosted runner. `release.env`, which comes out of the build container,
-is read as data (`scripts/release-env.sh`), never run. To check a download yourself, with the
-[GitHub CLI](https://cli.github.com/):
+ref and commit and a GitHub-hosted runner (`repackage.yml` for a
+[repackaged build](#packaging-a-finished-build-again), whose notes link the run that compiled it).
+`release.env`, which comes out of the build container, is read as data (`scripts/release-env.sh`),
+never run. To check a download yourself, with the [GitHub CLI](https://cli.github.com/):
 
 ```sh
 gh attestation verify zelium-0.23.0.1-z1-x86_64.AppImage --repo zeliumhq/zelium-linux \

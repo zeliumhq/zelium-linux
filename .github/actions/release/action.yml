@@ -9,6 +9,14 @@ inputs:
     description: "If 'true', mark the release as a pre-release"
     required: false
     default: "true"
+  signer-workflow:
+    description: "The workflow whose attest job signed the packages: build-parts.yml or repackage.yml"
+    required: false
+    default: "build-parts.yml"
+  build-run-id:
+    description: "With repackage.yml: the run of build.yml that compiled the packaged tree"
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -46,4 +54,6 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.token }}
         PRERELEASE: ${{ inputs.prerelease }}
+        SIGNER_WORKFLOW: ${{ inputs.signer-workflow }}
+        BUILD_RUN_ID: ${{ inputs.build-run-id }}
       run: bash ./.github/scripts/release.sh ./release-info ./release
