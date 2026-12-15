@@ -38,7 +38,7 @@ siso_state_report() {
 }
 
 compile() {
-    local timeout_s="$1" rc
+    local timeout_s="$1" rc timed_out=false started="$SECONDS"
 
     cd "$_src_dir"
     export SISO_PATH="${_src_dir}/third_party/siso/cipd/siso"
@@ -55,7 +55,15 @@ compile() {
 
     siso_state_report
 
-    if [ "$rc" -eq 124 ] && [ "${_gha_final:-false}" != true ]; then
+    # timeout exits 124 once it stopped the build, or 137 (KILL) when siso hadn't stopped 5 minutes
+    # after that. Then siso hasn't saved its state, and the next job redoes this one's work, which
+    # still beats ending the whole chain; 137 before the deadline is the OOM killer, though.
+    if [ "$rc" -eq 124 ] || { [ "$rc" -eq 137 ] && [ "$timeout_s" -gt 0 ] \
+            && [ $((SECONDS - started)) -ge "$timeout_s" ]; }; then
+        timed_out=true
+    fi
+
+    if [ "$timed_out" = true ] && [ "${_gha_final:-false}" != true ]; then
         echo "Task timed out after ${timeout_s}s; continuing in the next job."
         echo "status=running" >> "${GITHUB_OUTPUT:-/dev/null}"
         return 0

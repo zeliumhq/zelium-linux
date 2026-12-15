@@ -62,18 +62,8 @@ jobs:
           token: ${{ secrets.ZELIUM_REPO_TOKEN }}
           zelium-ref: ${{ inputs.zelium-ref }}
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build and cache Docker image
-        uses: docker/build-push-action@v5
-        with:
-          context: ./docker
-          file: ./docker/build.Dockerfile
-          tags: zelium-builder:trixie-slim
-          load: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max,ignore-error=true
+      - name: Build the builder image
+        uses: ./.github/actions/builder-image
 
       - name: Free up runner space
         if: runner.environment == 'github-hosted'

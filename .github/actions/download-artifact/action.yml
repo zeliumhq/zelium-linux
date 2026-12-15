@@ -1,0 +1,74 @@
+name: Download artifacts, with retries
+description: >-
+  actions/download-artifact@v4, tried up to three times, a minute and then three minutes apart: the
+  artifact storage drops a connection now and then, which shouldn't end a chain of 5-hour jobs. A
+  later attempt overwrites what a failed one left in path.
+
+inputs:
+  name:
+    description: "Name of the artifact to download; empty to download by pattern"
+    required: false
+    default: ""
+  pattern:
+    description: "A glob of the artifacts to download, when name is empty"
+    required: false
+    default: ""
+  path:
+    description: "Where to put them; empty for the workspace"
+    required: false
+    default: ""
+  merge-multiple:
+    description: "If 'true', put the files of all matching artifacts in path itself"
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Download
+      id: first
+      continue-on-error: true
+      uses: actions/download-artifact@v4
+      with:
+        name: ${{ inputs.name }}
+        pattern: ${{ inputs.pattern }}
+        path: ${{ inputs.path }}
+        merge-multiple: ${{ inputs.merge-multiple }}
+
+    - name: Wait a minute
+      if: steps.first.outcome == 'failure'
+      shell: bash
+      env:
+        NAME: ${{ inputs.name || inputs.pattern }}
+      run: |
+        echo "::warning::downloading ${NAME} failed; trying again in a minute"
+        sleep 60
+
+    - name: Download again
+      id: second
+      if: steps.first.outcome == 'failure'
+      continue-on-error: true
+      uses: actions/download-artifact@v4
+      with:
+        name: ${{ inputs.name }}
+        pattern: ${{ inputs.pattern }}
+        path: ${{ inputs.path }}
+        merge-multiple: ${{ inputs.merge-multiple }}
+
+    - name: Wait three minutes
+      if: steps.second.outcome == 'failure'
+      shell: bash
+      env:
+        NAME: ${{ inputs.name || inputs.pattern }}
+      run: |
+        echo "::warning::downloading ${NAME} failed again; trying a last time in three minutes"
+        sleep 180
+
+    - name: Download a last time
+      if: steps.second.outcome == 'failure'
+      uses: actions/download-artifact@v4
+      with:
+        name: ${{ inputs.name }}
+        pattern: ${{ inputs.pattern }}
+        path: ${{ inputs.path }}
+        merge-multiple: ${{ inputs.merge-multiple }}

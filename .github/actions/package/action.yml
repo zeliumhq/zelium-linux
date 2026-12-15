@@ -25,11 +25,33 @@ outputs:
 runs:
   using: composite
   steps:
-    - uses: docker/setup-buildx-action@v3
+    # Docker Hub, where the buildkit image comes from, refuses a pull now and then.
+    - name: Set up Docker Buildx
+      id: buildx
+      continue-on-error: true
+      uses: docker/setup-buildx-action@v3
+
+    - name: Wait a minute
+      if: steps.buildx.outcome != 'success'
+      shell: bash
+      run: |
+        echo "::warning::setting up Docker Buildx failed; trying again in a minute"
+        sleep 60
+
+    - name: Set up Docker Buildx again
+      if: steps.buildx.outcome != 'success'
+      uses: docker/setup-buildx-action@v3
+
+    # The finished tree with its tarball takes more than the runner image leaves free (the build
+    # jobs make the same room before they take the tree over).
+    - name: Free up runner space
+      if: ${{ inputs.from-cache == 'true' && runner.environment == 'github-hosted' }}
+      shell: bash
+      run: bash ./.github/scripts/cleanup.sh
 
     - name: Download build cache
       if: ${{ inputs.from-cache == 'true' }}
-      uses: actions/download-artifact@v4
+      uses: ./.github/actions/download-artifact
       with:
         name: build-cache-${{ env.ARCH }}
         path: .github/cache/
@@ -64,47 +86,42 @@ runs:
         ls -la build/release
 
     - name: Upload AppImage artifact
-      uses: actions/upload-artifact@v4
+      uses: ./.github/actions/upload-artifact
       with:
         name: zelium-${{ steps.info.outputs.version }}-${{ env.ARCH }}-AppImage
         path: build/release/zelium-${{ steps.info.outputs.version }}-${{ env.ARCH }}.AppImage*
-        if-no-files-found: error
         compression-level: 0
         retention-days: 14
 
     - name: Upload tar.xz artifact
-      uses: actions/upload-artifact@v4
+      uses: ./.github/actions/upload-artifact
       with:
         name: zelium-${{ steps.info.outputs.version }}-${{ env.ARCH }}-linux
         path: |
           build/release/zelium-${{ steps.info.outputs.version }}-${{ env.ARCH }}_linux.tar.xz
           build/release/zelium-${{ steps.info.outputs.version }}-${{ env.ARCH }}_linux.tar.xz.asc
-        if-no-files-found: error
         compression-level: 0
         retention-days: 14
 
     - name: Upload .deb artifact
-      uses: actions/upload-artifact@v4
+      uses: ./.github/actions/upload-artifact
       with:
         name: zelium-${{ steps.info.outputs.version }}-${{ env.ARCH }}-deb
         path: build/release/zelium-bin_*.deb
-        if-no-files-found: error
         compression-level: 0
         retention-days: 14
 
     - name: Upload symbols artifact
-      uses: actions/upload-artifact@v4
+      uses: ./.github/actions/upload-artifact
       with:
         name: zelium-${{ steps.info.outputs.version }}-${{ env.ARCH }}-symbols
         path: build/release/zelium-${{ steps.info.outputs.version }}-${{ env.ARCH }}_symbols.zip
-        if-no-files-found: error
         compression-level: 0
         retention-days: 14
 
     - name: Upload release info
-      uses: actions/upload-artifact@v4
+      uses: ./.github/actions/upload-artifact
       with:
         name: zelium-release-info-${{ env.ARCH }}
         path: build/release/zelium-${{ steps.info.outputs.version }}-${{ env.ARCH }}.env
-        if-no-files-found: error
         retention-days: 14

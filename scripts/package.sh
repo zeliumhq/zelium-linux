@@ -117,6 +117,16 @@ if [ "$_signing" = true ]; then
     _appimage_args+=(--sign)
 fi
 
+# Without --runtime-file, appimagetool downloads the runtime from GitHub, once and without
+# retrying; docker/package.Dockerfile fetched it already.
+case "$_arch" in
+    arm64) _runtime="/opt/appimage-runtime/runtime-aarch64" ;;
+    *) _runtime="/opt/appimage-runtime/runtime-${_arch}" ;;
+esac
+if [ -f "$_runtime" ]; then
+    _appimage_args+=(--runtime-file "$_runtime")
+fi
+
 appimagetool \
     -u "$_update_info" \
     "${_appimage_args[@]}" \

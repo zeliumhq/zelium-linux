@@ -9,6 +9,10 @@
 #
 # The marker's mtime, written down next to it, lets import-cache.sh check that the next job
 # unpacked the tree with the same mtimes.
+#
+# tar deletes each file once it is packed: nothing reads the tree after this (the runner is
+# discarded, a self-hosted one's checkout cleans build/ out), and the disk then never has to hold
+# the whole tree and its tarball (several GB more each part) at once, next to the swapfile.
 set -euxo pipefail
 
 _base_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && cd ../.. && pwd)"
@@ -25,5 +29,8 @@ rm -rf "build/download_cache"
 : > "$_marker"
 find "$_marker" -maxdepth 0 -printf '%T@\n' > "$_marker.mtime"
 
-tar --format=posix --pax-option=delete=atime,delete=ctime -cf - "build" \
+df -h .
+tar --format=posix --pax-option=delete=atime,delete=ctime --remove-files -cf - "build" \
     | zstd -f -T0 -3 -o "${_cache_tar}"
+ls -l "${_cache_tar}"
+df -h .

@@ -12,6 +12,10 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
+# Network operations are tried again when they fail.
+# shellcheck source=scripts/retry.sh
+. scripts/retry.sh
+
 branch="${ZELIUM_BRANCH:-main}"
 output="${GITHUB_OUTPUT:-/dev/null}"
 current="$(git rev-parse --abbrev-ref HEAD)"
@@ -37,7 +41,7 @@ helium_version() {
 old_commit="$(git ls-tree HEAD zelium | awk '{print $3}')"
 old_helium="$(helium_version)"
 
-zgit -C zelium fetch --depth 1 origin "refs/heads/${branch}"
+retry zgit -C zelium fetch --depth 1 origin "refs/heads/${branch}"
 new_commit="$(git -C zelium rev-parse FETCH_HEAD)"
 
 if [ "$new_commit" = "$old_commit" ]; then
@@ -47,7 +51,7 @@ if [ "$new_commit" = "$old_commit" ]; then
 fi
 
 git -C zelium checkout --force --detach FETCH_HEAD
-zgit -C zelium submodule update --init --recursive --force --depth 1
+retry zgit -C zelium submodule update --init --recursive --force --depth 1
 new_helium="$(helium_version)"
 
 revision="$(tr -dc '0-9' < revision.txt)"
@@ -72,11 +76,11 @@ git -c user.name='github-actions[bot]' \
     commit -m "$title" -m "$body"
 
 if [ "${BUMP_PUSH:-false}" = true ]; then
-    git push origin "HEAD:refs/heads/${current}"
+    retry git push origin "HEAD:refs/heads/${current}"
     echo "ref=${current}" >> "$output"
 else
     head="bump/zelium-${new_commit:0:12}"
-    git push --force origin "HEAD:refs/heads/${head}"
+    retry git push --force origin "HEAD:refs/heads/${head}"
     echo "ref=${head}" >> "$output"
     if ! gh pr create --base "$current" --head "$head" --title "$title" --body "$body"; then
         echo "::warning::pushed ${head}, but could not open a pull request. Allow GitHub Actions" \

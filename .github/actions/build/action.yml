@@ -27,9 +27,13 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Note when the job started
+      shell: bash
+      run: echo "ZELIUM_JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+
     - name: Download Docker image
       if: ${{ inputs.step != 'prepare' }}
-      uses: actions/download-artifact@v4
+      uses: ./.github/actions/download-artifact
       with:
         name: docker-image-${{ env.ARCH }}
         path: /tmp
@@ -45,7 +49,7 @@ runs:
 
     - name: Download build cache
       if: ${{ inputs.step != 'prepare' }}
-      uses: actions/download-artifact@v4
+      uses: ./.github/actions/download-artifact
       with:
         name: build-cache-${{ env.ARCH }}
         path: .github/cache/
@@ -60,6 +64,10 @@ runs:
       shell: bash
       run: bash ./.github/scripts/setup-swap.sh
 
+    # A GitHub-hosted job is cancelled 6 hours in, which ends the chain. The compile stops 5 h 15 min
+    # into the job at the latest (and after 5 hours of compiling): normally the steps before take
+    # a few minutes, but artifact downloads that needed their retries mustn't eat into the
+    # 45 minutes that stopping siso, packing the tree and uploading it (retries too) may take.
     - name: Build
       id: build
       shell: bash
@@ -69,18 +77,26 @@ runs:
         _use_existing_image: true
         _gha_final: ${{ inputs.final }}
         _runner_environment: ${{ runner.environment }}
-      run: bash ./scripts/docker-build.sh
+      run: |
+        deadline=$((${ZELIUM_JOB_STARTED_AT:-$(date +%s)} + 315 * 60))
+        _task_timeout=$((deadline - $(date +%s)))
+        if [ "$_task_timeout" -gt 18000 ]; then
+          _task_timeout=18000
+        elif [ "$_task_timeout" -lt 60 ]; then
+          _task_timeout=60
+        fi
+        echo "compiling for at most ${_task_timeout} s"
+        export _task_timeout
+        bash ./scripts/docker-build.sh
 
     - name: Export build cache
       shell: bash
       run: bash ./.github/scripts/export-cache.sh
 
     - name: Upload build cache
-      uses: actions/upload-artifact@v4
+      uses: ./.github/actions/upload-artifact
       with:
         name: build-cache-${{ env.ARCH }}
         path: .github/cache/build-cache-${{ env.ARCH }}.tar.zst
-        if-no-files-found: error
-        overwrite: true
         retention-days: 1
         compression-level: 0

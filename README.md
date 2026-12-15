@@ -103,10 +103,18 @@ A Chromium official build (ThinLTO, CFI) is heavy for GitHub's standard runners:
   over the tree (`load state done: eq:… new:… invalidate:…`).
 - No compiler cache: the repository's Actions cache (10 GB) holds a fraction of a Chromium
   build's objects, and sccache in it never got a hit.
-- `cleanup.sh` frees the runner's disk. `setup-swap.sh`, right before each compile, tops swap up
-  to 16 GB on runners with less than 32 GB of memory, so that the LTO link of `chrome` survives
-  on a 7 GB runner, slowly. The swapfile goes on the runner's temporary disk if it has one, and on
-  the build's disk only as far as that leaves 40 GB free for the build.
+- What goes over the network is tried again when it fails, so that one dropped connection doesn't
+  end a build of a day or more: artifacts up to three times (`.github/actions/upload-artifact`
+  and `download-artifact`), the builder image twice (`.github/actions/builder-image`), and git,
+  Chromium's tarballs, the PGO profiles and the packaging image's downloads a few times, minutes
+  apart (`scripts/retry.sh`). A part stops compiling 5 h 15 min into its job at the latest, which
+  leaves slow downloads no way to crowd out handing the tree on before the 6 h limit. The builder
+  image artifact is kept 3 days, long enough for all ten parts.
+- `cleanup.sh` frees the runner's disk, in the package job too. `export-cache.sh` deletes the
+  tree as it packs it, so the disk never holds both. `setup-swap.sh`, right before each compile,
+  tops swap up to 16 GB on runners with less than 32 GB of memory, so that the LTO link of
+  `chrome` survives on a 7 GB runner, slowly. The swapfile goes on the runner's temporary disk if
+  it has one, and on the build's disk only as far as that leaves 40 GB free for the build.
 
 ## Building locally
 

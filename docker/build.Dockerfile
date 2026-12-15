@@ -8,8 +8,9 @@ FROM debian:trixie-slim
 ARG UID=1000
 ARG GID=$UID
 
-# set deb to non-interactive mode and upgrade packages
+# set deb to non-interactive mode and upgrade packages; a download that fails is tried 5 times
 RUN echo 'debconf debconf/frontend select Noninteractive' | debconf-set-selections && export DEBIAN_FRONTEND=noninteractive
+RUN echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries
 RUN apt-get -y update && apt-get -y upgrade
 
 # install all needed distro packages

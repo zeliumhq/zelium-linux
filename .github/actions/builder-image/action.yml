@@ -1,0 +1,56 @@
+name: Build the builder image
+description: >-
+  Builds docker/build.Dockerfile (zelium-builder:trixie-slim) with the GitHub Actions cache, and
+  sets up Buildx and builds once more after a minute when that fails: Docker Hub (where the
+  buildkit and Debian images come from) refuses a pull now and then.
+
+inputs:
+  outputs:
+    description: >-
+      Where the image goes, as docker/build-push-action's outputs: type=docker loads it into
+      Docker, type=docker,dest=FILE writes it to FILE
+    required: false
+    default: type=docker
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Docker Buildx
+      id: buildx
+      continue-on-error: true
+      uses: docker/setup-buildx-action@v3
+
+    - name: Build and cache Docker image
+      id: image
+      if: steps.buildx.outcome == 'success'
+      continue-on-error: true
+      uses: docker/build-push-action@v5
+      with:
+        context: ./docker
+        file: ./docker/build.Dockerfile
+        tags: zelium-builder:trixie-slim
+        outputs: ${{ inputs.outputs }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max,ignore-error=true
+
+    - name: Wait a minute
+      if: steps.image.outcome != 'success'
+      shell: bash
+      run: |
+        echo "::warning::building the builder image failed; trying again in a minute"
+        sleep 60
+
+    - name: Set up Docker Buildx again
+      if: steps.buildx.outcome != 'success'
+      uses: docker/setup-buildx-action@v3
+
+    - name: Build and cache Docker image again
+      if: steps.image.outcome != 'success'
+      uses: docker/build-push-action@v5
+      with:
+        context: ./docker
+        file: ./docker/build.Dockerfile
+        tags: zelium-builder:trixie-slim
+        outputs: ${{ inputs.outputs }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max,ignore-error=true

@@ -6,8 +6,9 @@ FROM debian:trixie-slim
 ARG UID=1000
 ARG GID=$UID
 
-## Set deb to non-interactive mode and upgrade packages
+## Set deb to non-interactive mode and upgrade packages; a download that fails is tried 5 times
 RUN echo 'debconf debconf/frontend select Noninteractive' | debconf-set-selections && export DEBIAN_FRONTEND=noninteractive
+RUN echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries
 RUN apt -y update && apt -y upgrade
 
 ## Install system dependencies
@@ -21,8 +22,14 @@ RUN apt -y install --no-install-recommends \
     libudev1 libvulkan1 libx11-6 libxcb1 libxcomposite1 libxdamage1 \
     libxext6 libxfixes3 libxkbcommon0 libxrandr2
 
-## Install debbuild for .deb packaging
-RUN git clone --depth 1 --branch 24.12.0 https://github.com/debbuild/debbuild.git /tmp/debbuild \
+## Install debbuild for .deb packaging (the clone is tried 5 times)
+RUN for attempt in 1 2 3 4 5; do \
+        git clone --depth 1 --branch 24.12.0 https://github.com/debbuild/debbuild.git /tmp/debbuild \
+            && break; \
+        rm -rf /tmp/debbuild; \
+        [ "$attempt" -lt 5 ] || exit 1; \
+        sleep $((attempt * 10)); \
+    done \
     && cd /tmp/debbuild \
     && git checkout 65c140bf902aa4860709a899a0f197fd7aa05e56 \
     && perl configure --prefix=/usr \
@@ -32,7 +39,8 @@ RUN git clone --depth 1 --branch 24.12.0 https://github.com/debbuild/debbuild.gi
 
 ARG APPIMAGETOOL_VERSION=1.9.0
 
-RUN curl --fail -Lo /usr/bin/appimagetool-$(uname -m).AppImage \
+RUN curl --fail --location --retry 5 --retry-all-errors --retry-delay 10 \
+    -o /usr/bin/appimagetool-$(uname -m).AppImage \
     https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-$(uname -m).AppImage
 
 RUN cat <<EOF | (cd /usr/bin; sha256sum -c --strict --ignore-missing)
@@ -43,6 +51,18 @@ EOF
 RUN mv /usr/bin/appimagetool-$(uname -m).AppImage /usr/bin/appimagetool
 
 RUN chmod +x /usr/bin/appimagetool
+
+## appimagetool downloads the AppImage runtime from GitHub each time it runs, without retrying, at
+## the very end of a day-long build. Fetch it here instead (docker-package.sh retries the image
+## build) for both architectures; scripts/package.sh hands it over with --runtime-file. The same
+## continuous release that appimagetool would fetch.
+RUN mkdir -p /opt/appimage-runtime && for arch in x86_64 aarch64; do \
+        curl --fail --location --retry 5 --retry-all-errors --retry-delay 10 \
+            -o /opt/appimage-runtime/runtime-$arch \
+            https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-$arch \
+        && [ "$(head -c 4 /opt/appimage-runtime/runtime-$arch | od -An -tx1 | tr -d ' \n')" = 7f454c46 ] \
+        || exit 1; \
+    done
 
 # create builder user
 RUN if ! getent group "${GID}" >/dev/null; then \

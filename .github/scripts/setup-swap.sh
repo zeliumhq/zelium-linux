@@ -6,9 +6,10 @@
 # Runners with less than 32 GB of memory get their swap topped up to ZELIUM_SWAP_GB in all
 # (default 16); one with three quarters of that already is left alone. The file goes on the
 # runner's temporary disk (/mnt) when that is a disk of its own. On the build's disk it only takes
-# what leaves ZELIUM_SWAP_RESERVE_GB (default 40) free there, for the objects still to come and
-# for the build-cache tarball that the job packs at its end; with less than 2 GB to spare it adds
-# none. Running it twice adds nothing the second time. It warns instead of failing the job.
+# what leaves ZELIUM_SWAP_RESERVE_GB (default 40) free there, for the objects still to come (the
+# build-cache tarball that the job packs at its end takes the place of the tree it is packed
+# from, see export-cache.sh); with less than 2 GB to spare it adds none. Running it twice adds
+# nothing the second time. It warns instead of failing the job.
 set -uo pipefail
 
 gib_kib=$((1024 * 1024))

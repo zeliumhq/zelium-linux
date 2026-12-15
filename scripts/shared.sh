@@ -27,6 +27,9 @@ fi
 
 __zelium_shared_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 
+# shellcheck source=scripts/retry.sh
+. "${__zelium_shared_dir}/retry.sh"
+
 # Helium's tools import their own modules; keep __pycache__ out of the submodules.
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -78,6 +81,17 @@ check_sources() {
     done
 }
 
+# One try at Helium's downloads.py retrieve (see retry). It runs curl once per file and stops at
+# the first network error, keeping the file's start as <file>.partial for the next run to resume
+# (curl -C -). Chromium's tarballs take gigabytes, so that is worth a few tries; the tries after
+# the first start from scratch, since a server that ignores ranges refuses every resume.
+__retrieve() {
+    if [ "${RETRY_ATTEMPT:-1}" -gt 1 ]; then
+        rm -f "${_dl_cache}"/*.partial
+    fi
+    python3 "${_main_repo}/utils/downloads.py" retrieve -c "${_dl_cache}" "$@"
+}
+
 fetch_sources() {
     local stamp="${_src_dir}/.downloaded.stamp"
 
@@ -86,14 +100,12 @@ fetch_sources() {
         return 0
     fi
 
-    python3 "${_main_repo}/utils/downloads.py" retrieve \
-        -i "${_main_repo}/downloads.ini" "${_platform_dir}/downloads.ini" -c "${_dl_cache}" || return
+    retry __retrieve -i "${_main_repo}/downloads.ini" "${_platform_dir}/downloads.ini" || return
     python3 "${_main_repo}/utils/downloads.py" unpack \
         -i "${_main_repo}/downloads.ini" "${_platform_dir}/downloads.ini" -c "${_dl_cache}" \
         "${_src_dir}" || return
 
-    python3 "${_main_repo}/utils/downloads.py" retrieve \
-        -i "${_main_repo}/deps.ini" -c "${_dl_cache}" || return
+    retry __retrieve -i "${_main_repo}/deps.ini" || return
     python3 "${_main_repo}/utils/downloads.py" unpack \
         -i "${_main_repo}/deps.ini" -c "${_dl_cache}" "${_src_dir}" || return
 
@@ -180,6 +192,24 @@ __is_profdata() {
     [ -s "$1" ] && [ "$(head -c 8 "$1" | od -An -tx1 | tr -d ' \n')" = ff6c70726f666981 ]
 }
 
+# One try at Helium's PGO profile (see retry). pgo_profile.py tries three times within seconds,
+# then prints that the profile "could not be fetched" and exits 0, just as it exits 0 when Helium
+# has no profile for this Chromium; only the first is worth another try. Neither is a crash of the
+# script: the caller falls back to Google's profile then, as before.
+__helium_pgo_profile() {
+    local output
+
+    if ! output="$(python3 "${_main_repo}/utils/pgo_profile.py" "$@" 2>&1)"; then
+        echo "$output"
+        echo "Helium's pgo_profile.py failed"
+        return 0
+    fi
+    echo "$output"
+    case "$output" in
+        *'could not be fetched'*) return 1 ;;
+    esac
+}
+
 # The PGO profile of a with_pgo=true build, the first of:
 #   1. Helium's profile for this architecture (linux-x86_64, linux-arm64) of this Chromium branch.
 #      A profile trained on Helium still fits most of zelium: clang skips the functions whose code
@@ -205,12 +235,9 @@ fetch_pgo_profile() {
         *) __annotate error "no PGO profile is published for ${_build_arch}"; return 1 ;;
     esac
 
-    # Prints a note and exits 0 when there is no profile for this Chromium branch or it can't be
-    # fetched; a crash of the script falls back to Google's profile as well.
-    if ! python3 "${_main_repo}/utils/pgo_profile.py" --id "$helium_id" \
-            -o "${_src_dir}/${_pgo_profile}"; then
-        echo "Helium's pgo_profile.py failed"
-    fi
+    # A network error shouldn't swap Google's profile in for Helium's: a few tries, minutes apart.
+    RETRY_TIMES=3 retry __helium_pgo_profile --id "$helium_id" -o "${_src_dir}/${_pgo_profile}" \
+        || true
     if __is_profdata "${_src_dir}/${_pgo_profile}"; then
         _pgo_data_path="${_pgo_profile}"
         echo "PGO: Helium's ${helium_id} profile"

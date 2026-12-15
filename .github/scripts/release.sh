@@ -9,6 +9,9 @@
 # contents: write, and the repository's history and tags (actions/checkout with fetch-depth: 0).
 set -euo pipefail
 
+# shellcheck source=scripts/retry.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../../scripts/retry.sh"
+
 info_dir="$1"
 files_dir="$2"
 
@@ -105,4 +108,16 @@ if [ "${PRERELEASE:-true}" = true ]; then
     args+=(--prerelease)
 fi
 
-gh release create "$tag" -R "$GITHUB_REPOSITORY" "${args[@]}" "${files[@]}" "$files_dir/SHA256SUMS"
+# gh keeps the release a draft until all its files are up and deletes that draft when an upload
+# fails, so a failed attempt can simply be repeated. A release with the tag that is there before
+# an attempt was left by an earlier one (its cleanup failed too): that needs a person.
+create_release() {
+    if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+        echo "::error::an earlier attempt left release $tag behind; delete it and re-run this job"
+        exit 1
+    fi
+    gh release create "$tag" -R "$GITHUB_REPOSITORY" "${args[@]}" "${files[@]}" \
+        "$files_dir/SHA256SUMS"
+}
+
+RETRY_TIMES=3 retry create_release

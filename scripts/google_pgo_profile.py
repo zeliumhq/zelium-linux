@@ -62,13 +62,15 @@ def expected_md5(headers):
     return None
 
 
-def download(url, target, timeout=60, retries=3):
-    """Saves the object at url to target as it is stored; returns its response headers"""
+def download(url, target, timeout=60, retries=5):
+    """Saves the object at url to target as it is stored and checks its MD5; returns its response
+    headers. Tries again, 5 s, 10 s, 20 s... apart, when the network, the server or the MD5 fails"""
     # Asking for gzip keeps the bucket from unpacking the object on the way, so that the bytes
     # received are the ones x-goog-hash describes.
     request = urllib.request.Request(url, headers={'Accept-Encoding': 'gzip'})
 
     for attempt in range(retries):
+        last = attempt == retries - 1
         try:
             md5 = hashlib.md5()
             with urllib.request.urlopen(request, timeout=timeout) as response, \
@@ -77,24 +79,33 @@ def download(url, target, timeout=60, retries=3):
                     md5.update(chunk)
                     out.write(chunk)
                 headers = response.headers
-            break
         except urllib.error.HTTPError as error:
-            # A missing object stays missing; only the server's own errors are worth a retry.
-            if error.code < 500 or attempt == retries - 1:
+            # A missing object stays missing; the server's own errors, a timeout and a rate limit
+            # are worth another try.
+            if (error.code < 500 and error.code not in (408, 429)) or last:
                 raise Failure(f'{url}: HTTP {error.code} {error.reason}') from error
+            problem = f'HTTP {error.code} {error.reason}'
         except (OSError, http.client.HTTPException) as error:
-            if attempt == retries - 1:
+            if last:
                 raise Failure(f'{url}: {error}') from error
-        time.sleep(2 + 3 * attempt)
+            problem = str(error)
+        else:
+            want = expected_md5(headers)
+            if want is None:
+                raise Failure(f'{url}: the response has no MD5 to check it against')
+            got = base64.b64encode(md5.digest()).decode()
+            if got == want:
+                return headers
+            # A download that broke off without an error comes out short.
+            if last:
+                raise Failure(f'{url}: MD5 {got} instead of {want}')
+            problem = f'MD5 {got} instead of {want}'
 
-    want = expected_md5(headers)
-    if want is None:
-        raise Failure(f'{url}: the response has no MD5 to check it against')
-    got = base64.b64encode(md5.digest()).decode()
-    if got != want:
-        raise Failure(f'{url}: MD5 {got} instead of {want}')
+        delay = 5 * 2**attempt
+        print(f'{url}: {problem}; trying again in {delay} s', file=sys.stderr)
+        time.sleep(delay)
 
-    return headers
+    raise AssertionError('unreachable')
 
 
 def unpack(source, target, encoding):

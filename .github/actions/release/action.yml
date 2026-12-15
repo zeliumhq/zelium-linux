@@ -14,28 +14,28 @@ runs:
   using: composite
   steps:
     - name: Download release info
-      uses: actions/download-artifact@v4
+      uses: ./.github/actions/download-artifact
       with:
         pattern: zelium-release-info-*
         path: ./release-info/
         merge-multiple: true
 
     - name: Download AppImage artifacts
-      uses: actions/download-artifact@v4
+      uses: ./.github/actions/download-artifact
       with:
         pattern: zelium-*-AppImage
         path: ./release/
         merge-multiple: true
 
     - name: Download tar.xz artifacts
-      uses: actions/download-artifact@v4
+      uses: ./.github/actions/download-artifact
       with:
         pattern: zelium-*-linux
         path: ./release/
         merge-multiple: true
 
     - name: Download .deb artifacts
-      uses: actions/download-artifact@v4
+      uses: ./.github/actions/download-artifact
       with:
         pattern: zelium-*-deb
         path: ./release/
