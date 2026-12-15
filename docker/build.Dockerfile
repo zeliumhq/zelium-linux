@@ -1,6 +1,8 @@
 # Builder image: Debian trixie with what a Chromium build and Helium's tools need.
 # From helium-linux's docker/build.Dockerfile; zelium adds `patch` (scripts/sync_patches.py)
-# explicitly instead of relying on dpkg-dev to pull it in.
+# explicitly instead of relying on dpkg-dev to pull it in, and leaves out sccache: on
+# GitHub-hosted runners the Actions cache it would use holds a fraction of a Chromium build's
+# objects, and in zelium's chained builds it never got a single hit.
 FROM debian:trixie-slim
 
 ARG UID=1000
@@ -22,15 +24,6 @@ RUN apt-get -y install bison ca-certificates curl debhelper desktop-file-utils f
   uuid-dev valgrind wdiff x11-apps xcb-proto xfonts-base xvfb xz-utils yasm zstd
 
 RUN apt-get -y install git patch python3-pillow python3-requests rsync sudo vim
-
-# install sccache
-ARG SCCACHE_VERSION=0.10.0
-
-RUN curl --fail -Lo /tmp/sccache.tar.gz \
-    https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/sccache-v${SCCACHE_VERSION}-x86_64-unknown-linux-musl.tar.gz
-
-RUN tar --strip-components=1 -xvzf /tmp/sccache.tar.gz \
-    -C /usr/bin --wildcards '*/sccache'
 
 # create builder user
 RUN if ! getent group "${GID}" >/dev/null; then \

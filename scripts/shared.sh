@@ -246,6 +246,7 @@ write_gn_args() {
             echo "chrome_pgo_phase=0"
         fi
 
+        # Only outside Docker: the builder image has neither (see docker/build.Dockerfile).
         if command -v sccache >/dev/null 2>&1 && env | grep -q '^SCCACHE_'; then
             echo 'cc_wrapper="sccache"'
         elif command -v ccache >/dev/null 2>&1; then

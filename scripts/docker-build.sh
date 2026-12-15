@@ -41,10 +41,6 @@ for name in _ci_step _gha_final _task_timeout _with_pgo _runner_environment GITH
     fi
 done
 
-for name in $(env | grep -E '^(SCCACHE|ACTIONS)_' | cut -d= -f1); do
-    _extra_env+=(-e "$name")
-done
-
 _gha_mount=()
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
     _gha_mount=(-v "$GITHUB_OUTPUT:$GITHUB_OUTPUT")

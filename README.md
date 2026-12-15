@@ -21,8 +21,9 @@ follows closely.
 5. The PGO profile: Helium's for the architecture (`linux-x86_64`, `linux-arm64`), else Google's
    that `chrome/build/linux.pgo.txt` names (right after a Chromium update Helium hasn't trained
    yet). With neither the build fails; `--no-pgo` / the `pgo` input builds without PGO
-6. GN args: Helium's `flags.gn` and `flags.linux.gn`, then `flags.zelium.gn`, then the target CPU,
-   PGO and sccache. A later file wins for the same key.
+6. GN args: Helium's `flags.gn` and `flags.linux.gn`, then `flags.zelium.gn`, then the target CPU
+   and PGO (and sccache or ccache when a build outside Docker finds one). A later file wins for
+   the same key.
 7. `gn gen out/Default`, and `build/release.env` with the version and the commits built
 
 Unlike Helium, a zelium build does not run `name_substitution.py`: zelium's `branding.patch`
@@ -95,8 +96,13 @@ A Chromium official build (ThinLTO, CFI) is heavy for GitHub's standard runners:
   and not always that. Public repositories don't use up minutes.
 - The parts hand the build directory over as an artifact of several GB, deleted once packaged.
   Free plans include 500 MB of Actions storage; check that the account can store it.
-- sccache keeps objects in the repository's Actions cache (10 GB), which makes rebuilds of a
-  similar tree much faster than a cold build.
+- The build directory goes from part to part as a POSIX (pax) tarball, which keeps mtimes to the
+  nanosecond: siso's state (`out/Default/.siso_fs_state`) records them that precisely and builds
+  every output again whose mtime changed, which tar's default format (whole seconds) did to all
+  of them. `import-cache.sh` checks this before a part starts, and each part prints how siso took
+  over the tree (`load state done: eq:… new:… invalidate:…`).
+- No compiler cache: the repository's Actions cache (10 GB) holds a fraction of a Chromium
+  build's objects, and sccache in it never got a hit.
 - `cleanup.sh` frees the runner's disk. `setup-swap.sh`, right before each compile, tops swap up
   to 16 GB on runners with less than 32 GB of memory, so that the LTO link of `chrome` survives
   on a 7 GB runner, slowly. The swapfile goes on the runner's temporary disk if it has one, and on

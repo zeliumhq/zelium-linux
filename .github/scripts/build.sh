@@ -15,12 +15,27 @@ set -euxo pipefail
 
 setup_environment
 
-# sccache keeps its objects in the GitHub Actions cache, whose URL and token
-# mozilla-actions/sccache-action exports; without them it is left out.
-if [ -n "${ACTIONS_RESULTS_URL:-}${ACTIONS_CACHE_URL:-}" ]; then
-    export SCCACHE_GHA_ENABLED=on
-    export SCCACHE_GHA_VERSION="zelium-${_build_arch}"
-fi
+# How siso took over the tree that the job before handed down, and whether it saved its state for
+# the next job; siso logs to the container's /tmp, which is gone once the job ends. In
+# "load state done: eq:… new:… not-exist:… fail:… invalidate:…", the entries counted as new or
+# invalidate are forgotten and their steps run again: thousands of them mean the tree came over
+# with other mtimes (see export-cache.sh) and this part started over.
+siso_state_report() {
+    local log="${_out_dir}/siso.INFO" lines counts new invalidate
+
+    [ -r "$log" ] || return 0
+    lines="$(grep -hE 'load state done|Saved fs state|not save state|Failed to (load|save) fs state' \
+        "$log")" || return 0
+    echo "$lines"
+
+    counts="$(grep -m1 -oE 'load state done: .*' <<< "$lines")" || return 0
+    new="$(grep -oE ' new:[0-9]+' <<< "$counts" | cut -d: -f2)" || new=0
+    invalidate="$(grep -oE ' invalidate:[0-9]+' <<< "$counts" | cut -d: -f2)" || invalidate=0
+    if [ $((new + invalidate)) -ge 1000 ]; then
+        __annotate warning "siso forgot $((new + invalidate)) entries of the build tree it was" \
+            "handed and built them again (${counts})"
+    fi
+}
 
 compile() {
     local timeout_s="$1" rc
@@ -37,6 +52,8 @@ compile() {
     fi
     rc=$?
     set -e
+
+    siso_state_report
 
     if [ "$rc" -eq 124 ] && [ "${_gha_final:-false}" != true ]; then
         echo "Task timed out after ${timeout_s}s; continuing in the next job."
