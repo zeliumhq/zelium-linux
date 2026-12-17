@@ -195,3 +195,6 @@ create_release() {
 }
 
 RETRY_TIMES=3 retry create_release
+
+# For the flake job that follows (flake.yml), which points the Nix flake at this release.
+echo "tag=${tag}" >> "${GITHUB_OUTPUT:-/dev/null}"

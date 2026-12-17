@@ -154,6 +154,8 @@ jobs:
       contents: write
       # gh attestation verify of every file before it is published
       attestations: read
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -161,8 +163,22 @@ jobs:
           fetch-tags: true
 
       - uses: ./.github/actions/release
+        id: release
         with:
           token: ${{ github.token }}
           prerelease: ${{ inputs.prerelease }}
           signer-workflow: repackage.yml
           build-run-id: ${{ inputs.run-id }}
+
+  # As in build.yml: the Nix flake points at the release once it is out.
+  flake:
+    name: Update the Nix flake
+    needs: release
+    if: ${{ !cancelled() && needs.release.result == 'success' && github.ref == 'refs/heads/main' }}
+    uses: ./.github/workflows/flake.yml
+    permissions:
+      contents: write
+      attestations: read
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+      signer-workflow: repackage.yml

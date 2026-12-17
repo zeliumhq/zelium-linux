@@ -7,6 +7,71 @@ a zelium commit as the `zelium` submodule, and zelium in turn pins Helium's `hel
 Based on [helium-linux](https://github.com/imputnet/helium-linux), whose build and packaging this
 follows closely.
 
+## Nix and NixOS
+
+The flake installs a release's tarball, the same build as the AppImage and the `.deb`, with its
+binaries patched onto Nix's libraries:
+
+```sh
+nix run github:zeliumhq/zelium-linux
+```
+
+In a NixOS flake (for Home Manager, the same overlay and `home.packages = [ pkgs.zelium ];`):
+
+```nix
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs.zelium.url = "github:zeliumhq/zelium-linux";
+  inputs.zelium.inputs.nixpkgs.follows = "nixpkgs";
+
+  outputs = { nixpkgs, zelium, ... }: {
+    nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
+      modules = [
+        ./configuration.nix
+        { nixpkgs.overlays = [ zelium.overlays.default ]; }
+        ({ pkgs, ... }: { environment.systemPackages = [ pkgs.zelium ]; })
+      ];
+    };
+  };
+}
+```
+
+Without the overlay, the package is `zelium.packages.${pkgs.stdenv.hostPlatform.system}.default`.
+
+Options, with `.override { ... }` on the package:
+
+| Option | |
+|---|---|
+| `commandLineArgs` | flags for every start: a string, as nixpkgs' Chromium takes it, or a list (`[ "--force-dark-mode" ]`) |
+| `enableVideoAcceleration` | VA-API decoding and encoding (`--enable-features`); off, as in the other packages |
+| `enableVulkan` | `--enable-features=Vulkan` |
+| `plasmaSupport` | Chromium's QT mode (Settings → Appearance) with KDE Plasma's theme |
+| `pulseSupport`, `libvaSupport` | the PulseAudio and VA-API libraries (on) |
+
+`NIXOS_OZONE_WL=1` starts it on Wayland, as it does nixpkgs' Chromium. It runs as the other
+packages do ([package/README.md](package/README.md)): `zelium.desktop`, window class `zelium`, the
+icon in every size, the profile in `~/.config/zelium` (`ZELIUM_CONFIG_HOME` moves it), next to an
+installed Helium. The libraries it loads while it runs (GL, Vulkan, VA-API, PipeWire, GTK,
+libsecret, Kerberos) are in its binaries' RUNPATH, so the programs it starts inherit no
+`LD_LIBRARY_PATH`. GPU drivers come from `/run/opengl-driver`, as for every nixpkgs program; outside
+NixOS that takes something like nixGL.
+
+`nix/sources.json` names the release: its version, its date and each architecture's tarball with
+its hash. After every release of `main`, `build.yml` and `repackage.yml` call `flake.yml`, which
+checks each tarball's provenance as the release did and commits the new hashes to `main`; it never
+runs before the release, which checks provenance at the commit it tags. By hand, after checking the
+download yourself ([below](#build-cache-and-verifying-releases)):
+
+```sh
+scripts/update-flake.sh --tag 0.23.0.1-z1          # the release's SHA256SUMS
+scripts/update-flake.sh build/release/SHA256SUMS   # or a local one
+```
+
+Until a version's first release `nix/sources.json` has its URL but `"hash": null`: the flake
+evaluates, and building it stops with a message. `nix flake check` tests `update-flake.sh`.
+`flake.lock` pins `nixos-unstable`; with `inputs.nixpkgs.follows` the package is built from your
+own nixpkgs instead.
+
 ## How a build is put together
 
 `scripts/shared.sh` prepares the Chromium tree in this order:
@@ -55,6 +120,7 @@ otherwise (`bump.yml` does this). A build of a zelium commit other than the pinn
 | `repackage.yml` | Packages the build tree a `build.yml` run left behind (its `build-cache-<arch>`) without compiling: [below](#packaging-a-finished-build-again) |
 | `verify.yml` | Prepares the tree without compiling (about 30 min), on pull requests and after `bump.yml` |
 | `bump.yml` | Moves `zelium` to the newest commit of a branch, bumps `revision.txt`, opens a PR |
+| `flake.yml` | Points the [Nix flake](#nix-and-nixos) at a release of `main` (`nix/sources.json`), once its tarballs' provenance checks out; called by `build.yml` and `repackage.yml` after a release |
 
 The parts mode is Helium's: a GitHub-hosted job stops after 6 h, so each job compiles for 5 h,
 uploads the build directory as an artifact and the next job carries on. The runner, the mode and
@@ -107,8 +173,11 @@ Settings:
 
 - *Actions → General → Allow GitHub Actions to create and approve pull requests*, for `bump.yml`
   to open its pull request. Without it the bump stays on a `bump/zelium-…` branch.
-- The workflows ask for the permissions they need (`contents: write` only for releases and
-  bumps), so the default workflow permissions can stay read-only.
+- The workflows ask for the permissions they need (`contents: write` only for releases, bumps and
+  the flake's commit), so the default workflow permissions can stay read-only.
+- `flake.yml` pushes its commit to `main` with the run's token. A branch protection rule or a
+  ruleset that stops that makes its job fail once the release is out; then run
+  `scripts/update-flake.sh` by hand and push.
 
 ## Runners and what a build costs
 

@@ -1,0 +1,68 @@
+name: Update the Nix flake
+
+# Points the Nix flake (flake.nix, nix/package.nix) at a release: nix/sources.json gets the URL
+# and hash of each architecture's tarball, in a commit on main. build.yml and repackage.yml call it
+# once their release job has published a release of main; run it by hand for a release they
+# didn't (the newest when the tag is empty).
+#
+# Never before the release: release.sh verifies the packages' provenance at the commit it tags, so
+# the commit naming their hashes comes after that one. The tarballs are verified again here
+# (.github/scripts/flake-release.sh): the provenance of the signer workflow from main, at the
+# tag's commit, on a GitHub-hosted runner, and the release's SHA256SUMS.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release to point the flake at (empty: the newest)"
+        type: string
+        default: ""
+      signer-workflow:
+        description: "The workflow that attested its packages"
+        type: choice
+        options: [build-parts.yml, repackage.yml]
+        default: build-parts.yml
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      signer-workflow:
+        required: false
+        type: string
+        default: build-parts.yml
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  update:
+    name: Point the flake at the release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # One commit to main at a time.
+    concurrency:
+      group: flake-update
+      cancel-in-progress: false
+    permissions:
+      # the commit to main
+      contents: write
+      # gh attestation verify of every tarball
+      attestations: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Point nix/sources.json at the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          SIGNER_WORKFLOW: ${{ inputs.signer-workflow }}
+        run: bash ./.github/scripts/flake-release.sh "$TAG" "$SIGNER_WORKFLOW"

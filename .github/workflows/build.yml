@@ -111,6 +111,8 @@ jobs:
       contents: write
       # gh attestation verify of every file before it is published
       attestations: read
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -118,6 +120,21 @@ jobs:
           fetch-tags: true
 
       - uses: ./.github/actions/release
+        id: release
         with:
           token: ${{ github.token }}
           prerelease: ${{ inputs.prerelease }}
+
+  # Once a release of main is out, the Nix flake points at it: a commit on main after the tagged
+  # one, never before it (release.sh verifies the provenance at the commit it tags).
+  flake:
+    name: Update the Nix flake
+    needs: release
+    if: ${{ !cancelled() && needs.release.result == 'success' && github.ref == 'refs/heads/main' }}
+    uses: ./.github/workflows/flake.yml
+    permissions:
+      contents: write
+      attestations: read
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+      signer-workflow: build-parts.yml

@@ -18,6 +18,11 @@ inputs:
     required: false
     default: ""
 
+outputs:
+  tag:
+    description: "The release's tag, zelium's version"
+    value: ${{ steps.create.outputs.tag }}
+
 runs:
   using: composite
   steps:
@@ -50,6 +55,7 @@ runs:
         merge-multiple: true
 
     - name: Create release
+      id: create
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
