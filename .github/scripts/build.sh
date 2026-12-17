@@ -45,11 +45,23 @@ siso_state_report() {
 }
 
 compile() {
-    local timeout_s="$1" rc timed_out=false started="$SECONDS"
+    local timeout_s="$1" rc timed_out=false started="$SECONDS" mem_mb
 
     cd "$_src_dir"
     export SISO_PATH="${_src_dir}/third_party/siso/cipd/siso"
     siso_cache_flags
+
+    # A GitHub-hosted runner has 16 GB. When a warm build misses the cache for chrome/browser (a
+    # change to a generated header), it compiles the heaviest files there (browser_prefs.cc,
+    # profile_impl.cc) while lld links v8_context_snapshot_generator in 6 GB beside siso's 4.5 GB,
+    # and the runner stopped answering three times at that point. With less than 24 GB, siso runs 3
+    # local jobs instead of one per core and keeps its Go heap under 3 GiB. The warm-up, which
+    # links nothing, keeps all of them.
+    mem_mb="$(awk '$1 == "MemTotal:" { print int($2 / 1024) }' /proc/meminfo)"
+    if [[ "$mem_mb" =~ ^[0-9]+$ ]] && [ "$mem_mb" -lt 24576 ]; then
+        export SISO_LIMITS=local=3 GOMEMLIMIT=3GiB
+        echo "${mem_mb} MiB of memory: SISO_LIMITS=${SISO_LIMITS} GOMEMLIMIT=${GOMEMLIMIT}"
+    fi
 
     set +e
     if [ "$timeout_s" -gt 0 ]; then

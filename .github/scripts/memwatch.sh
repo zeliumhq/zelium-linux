@@ -4,9 +4,9 @@
 # in memory), swapped in and out since the line before, the share of that time in which every task
 # waited for memory and for the disk (the kernel's pressure stall information, "full"), processes
 # the kernel killed for memory since then (in the whole system or a container that hit its limit),
-# and the three biggest processes. The build step runs it beside the compile, so that a job the runner
-# gave up on ("The hosted runner lost communication with the server") still shows in its log how
-# memory went until then.
+# and the four programs that use the most memory (with the number of their processes). The build
+# step runs it beside the compile, so that a job the runner gave up on ("The hosted runner lost
+# communication with the server") still shows in its log how memory went until then.
 set -u
 
 interval="${1:-60}"
@@ -36,8 +36,11 @@ report() {
     now_io=$(stalled io)
     elapsed=$((SECONDS - last_time))
     [ "$elapsed" -gt 0 ] || elapsed=1
-    biggest="$({ ps -eo rss=,comm= --sort=-rss | head -n 3 \
-        | awk '{ printf "%s%s %.1f GiB", (NR > 1 ? ", " : ""), $2, $1 / 1048576 }'; } 2>/dev/null)"
+    biggest="$({ ps -eo rss=,comm= \
+        | awk '{ rss[$2] += $1; n[$2]++ } END { for (c in rss) print rss[c], c, n[c] }' \
+        | sort -rn | head -n 4 \
+        | awk '{ printf "%s%s%s %.1f GiB", (NR > 1 ? ", " : ""), $2, ($3 > 1 ? " x" $3 : ""),
+                 $1 / 1048576 }'; } 2>/dev/null)"
     awk -v in_kib=$(((now_in - last_in) * page_kib)) -v out_kib=$(((now_out - last_out) * page_kib)) \
         -v stall_us=$((now_stall - last_stall)) -v io_us=$((now_io - last_io)) \
         -v kills=$((now_kills - last_kills)) -v elapsed="$elapsed" -v biggest="$biggest" '

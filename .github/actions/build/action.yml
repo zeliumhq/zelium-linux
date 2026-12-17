@@ -240,8 +240,8 @@ runs:
         fi
         echo "compiling for at most ${_task_timeout} s"
         export _task_timeout
-        # The runner's memory once a minute, in this step's log (memwatch.sh).
-        bash ./.github/scripts/memwatch.sh 60 &
+        # The runner's memory every 10 seconds, in this step's log (memwatch.sh).
+        bash ./.github/scripts/memwatch.sh 10 &
         memwatch=$!
         trap 'kill "$memwatch" 2>/dev/null || true' EXIT
         bash ./scripts/docker-build.sh
