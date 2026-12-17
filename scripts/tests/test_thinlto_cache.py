@@ -189,13 +189,24 @@ class ThinLTOCacheTest(unittest.TestCase):
             info.linkname = target
             return (info,)
 
+        def sparse(name):
+            # A PAX sparse file: 3 bytes in the archive, 1000 once unpacked.
+            info, data = reg(name)
+            info.pax_headers = {'GNU.sparse.major': '0', 'GNU.sparse.minor': '1',
+                                'GNU.sparse.name': name, 'GNU.sparse.realsize': '1000',
+                                'GNU.sparse.map': '0,3'}
+            return info, data
+
         thinlto_cache.check(forge('ok.tar.zst', [reg(entry(1))]), SLOT)
         for bad in (forge('link.tar.zst', [link(entry(1), '/etc/passwd')]),
                     forge('dir.tar.zst', [reg('../' + entry(1))]),
                     forge('name.tar.zst', [reg('llvmcache-xyz')]),
                     forge('twice.tar.zst', [reg(entry(1)), reg(entry(1))]),
                     forge('more.tar.zst', [reg(entry(1)), reg(entry(2))]),
-                    forge('less.tar.zst', [])):
+                    forge('less.tar.zst', []),
+                    forge('sparse.tar.zst', [sparse(entry(1))],
+                          {'format': thinlto_cache.FORMAT, 'slot': SLOT, 'salt': 'a' * 64,
+                           'entries': 1, 'bytes': 1000})):
             with self.subTest(bad.name), self.assertRaises(thinlto_cache.Refused):
                 thinlto_cache.check(bad, SLOT)
         missing_salt = forge('salt.tar.zst', [reg(entry(1))],

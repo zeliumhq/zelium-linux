@@ -292,7 +292,8 @@ def read_archive(archive, slot, on_meta=None, on_entry=None):
             total = 0
             for member in tar:
                 if meta is None:
-                    if member.name != META or not member.isreg() or member.size > MAX_META:
+                    if (member.name != META or not member.isreg() or member.issparse()
+                            or member.size > MAX_META):
                         raise Refused(f'the archive does not start with {META}')
                     meta = json.loads(tar.extractfile(member).read())
                     if not isinstance(meta, dict) or meta.get('format') != FORMAT:
@@ -309,7 +310,7 @@ def read_archive(archive, slot, on_meta=None, on_entry=None):
                     if on_meta is not None and on_meta(meta) is False:
                         return meta
                     continue
-                if not member.isreg() or not ENTRY.fullmatch(member.name):
+                if not member.isreg() or member.issparse() or not ENTRY.fullmatch(member.name):
                     raise Refused(f'unexpected member {member.name!r} in the archive')
                 if member.name in seen:
                     raise Refused(f'{member.name} is twice in the archive')
