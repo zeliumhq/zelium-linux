@@ -125,6 +125,7 @@ one gets `.g<commit>` appended and can't be released.
 | `warm-helium-cache.yml` | Fills the remote cache for a new Helium release before zelium is ported to it: [below](#cache-warm-up-for-a-new-helium) |
 | `warm-helium-shard.yml` | Called by `warm-helium-cache.yml`: one shard's compiles, and the job that attests and publishes its manifest |
 | `cache-check.yml` | Starts and stops the remote cache as a build part would, without compiling: whether a slot's manifest (and a warm-up's) verifies and loads |
+| `thinlto-check.yml` | Called by `build.yml` after some builds: links `helium` again without the ThinLTO cache and compares the bytes: [below](#thinlto-cache) |
 | `bump.yml` | Moves `zelium` to the newest commit of a branch, keeps `revision.txt` on an unreleased version, opens a PR (or pushes) |
 | `flake.yml` | Points the [Nix flake](#nix-and-nixos) at a release of `main` (`nix/sources.json`), once its tarballs' provenance checks out; called by `build.yml` and `repackage.yml` after a release |
 
@@ -294,6 +295,54 @@ gh attestation verify ac.zst --repo zeliumhq/zelium-linux \
 and the proxy only accepts a manifest that carries the slot it was fetched from, under the build's
 own. Only a build whose tree is of exactly that helium-linux commit looks at those slots. Expected hit rate for 0.23.0.1 → 0.23.3.1: 99.4–99.5 % (pristine Helium: 93.1 %). The
 details, the numbers behind them and how to port it to another platform: [docs/warm-up.md](docs/warm-up.md).
+
+### ThinLTO cache
+
+The official build links `helium` with ThinLTO, and lld keeps the native code it generates for each
+module in `out/Default/thinlto-cache`, keyed by the module's bitcode, what it imports and exports,
+the symbol resolutions and the code generation options. Builds hand that cache on, so that a build
+whose modules mostly did not change (a zelium commit on the same Helium) reads them instead of
+generating them all again, which is most of the 27 min `helium` takes to link on a 4-core runner.
+A new Helium brings a new PGO profile, every module's bitcode changes, and that first build links
+cold. Only x86_64 builds use it: they are the ones the check below covers.
+
+- The part that linked packs the entries its links read or wrote
+  (`.github/scripts/thinlto_cache.py`), with a salt of the link configuration that LLVM's key
+  leaves out (clang's revision, the link rule, the `ldflags` and `libs` of the `helium` and
+  `chromedriver` links): an archive of another salt is not unpacked.
+- `thinlto_publish` in `build-parts.yml`, GitHub-hosted and without build code like
+  `cache_part_NN`, checks the archive against the digest the part reported and its format, attests
+  it and publishes it to `<slot>.thinlto` on the cache server (`reapi-trust-proxy push-file`). A
+  build that restored an archive replaces only that one: if the slot holds anything else by then
+  (`reapi-trust-proxy stat-file`), because a check reset it or a newer build published, it
+  publishes nothing. A build that linked cold always publishes. Archives stop at 8 GiB.
+- The first part of the next build restores it only if this accepts it, and links without it
+  otherwise:
+
+  ```sh
+  gh attestation verify thinlto.tar.zst --repo zeliumhq/zelium-linux \
+      --signer-workflow zeliumhq/zelium-linux/.github/workflows/build-parts.yml@refs/heads/main \
+      --source-ref refs/heads/main --deny-self-hosted-runners
+  ```
+
+  Builds of a `zelium-ref` restore nothing (they run without the cache); other read builds restore
+  and publish nothing.
+
+Chromium warns that the cache can make a build non-deterministic (`thin_lto_enable_cache` in
+`build/config/compiler/BUILD.gn`, crbug.com/1486045, a restricted bug). So `thinlto-check.yml`
+measures it: after a build that linked with a restored cache and that `thinlto_plan` picks,
+beside the release, which does not wait for it, it takes the build's tree, links `helium` again
+with an empty cache, and compares the binary and every entry the cold link wrote with the one of
+the same key that the build's link used. It runs on every such build until three checks in a row
+passed, then once a week (`thinlto-check` in `build.yml`: `auto`, `always`, `never`). When
+anything differs, or the check cannot finish, it fails and replaces `<slot>.thinlto` with a reset
+marker: the next builds link cold, a build that restored the cache before the reset does not
+publish, and the next three builds that restore one are checked again.
+
+`repro: true` in `build.yml` builds the pinned zelium from nothing, with the same GN args as any
+build, but in a read-only slot of its own (`<slot>-repro`) that holds no manifest, warm-up or
+ThinLTO cache, and never releases: its packages, compared with those of a cached build of the same
+commit, show whether the build is reproducible.
 
 Every package of a release carries build provenance (SLSA v1): the `attest` job of
 `build-parts.yml`, GitHub-hosted, signs the digests the package job reported without ever seeing

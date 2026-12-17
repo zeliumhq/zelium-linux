@@ -19,6 +19,8 @@
 #              (signed by warm-helium-shard.yml); starts the proxy on the Docker bridge's gateway
 #              and deletes the client key as soon as it serves; writes mode= and address= to
 #              GITHUB_OUTPUT
+#              With THINLTO_OUT (a build that links): also the slot's ThinLTO cache, SLOT.thinlto,
+#              if build-parts.yml on main attested it, to THINLTO_OUT; writes thinlto=
 #     stop     stops the proxy and adds its summary; fails when the cache server sent a blob whose
 #              SHA-256 didn't match; writes publish=true, manifest= and sha256= when the manifest it
 #              saved may be handed to a cache_part job (BUILD_OK=true, write mode, new results),
@@ -30,6 +32,18 @@
 #              their jobs reported, and the manifest with reapi-trust-proxy inspect; writes
 #              manifest= for actions/attest-build-provenance
 #     push     publishes the attested manifest, with the client key in RUNNER_TEMP for that long
+#
+#   The thinlto_publish job (ubuntu-latest; id-token and attestations: write; no build code),
+#   .github/actions/thinlto-publish:
+#     thinlto-inspect  checks the proxy binary and the ThinLTO cache archive (THINLTO_ARCHIVE)
+#                      against the digests their jobs reported, and the archive's format and slot;
+#                      writes archive=
+#     thinlto-push     publishes the attested archive to SLOT.thinlto if the slot still holds the
+#                      archive this build restored (THINLTO_BASE, its SHA-256), or after a cold
+#                      link (THINLTO_BASE=cold)
+#
+#   The reset job of thinlto-check.yml (ubuntu-latest; no build code, nothing to sign):
+#     thinlto-reset    replaces SLOT.thinlto with the reset marker
 #
 #   cleanup    stops a proxy still running, deletes the client key and the rest (every job)
 #
@@ -55,6 +69,14 @@ summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
 trusted_repo=zeliumhq/zelium-linux
 trusted_ref=refs/heads/main
 signer_workflow=build-parts.yml
+# The ThinLTO cache (SLOT.thinlto) is attested by build-parts.yml's thinlto_publish job alone. A
+# ThinLTO cache check that found differences (thinlto-check.yml) replaces it with these bytes, which
+# no one attests: builds then link cold, and only a build that did publishes a cache again.
+signer_workflow_builds=build-parts.yml
+thinlto_reset_marker='zelium-thinlto-reset-1'
+# The biggest ThinLTO cache archive a build fetches (thinlto_cache.py's MAX_ARCHIVE): the cache
+# server is untrusted, and must not fill the runner's disk with whatever it sends.
+thinlto_max_size=$((8 << 30))
 # The cache warm-up's shards (warm-helium-cache.yml, docs/warm-up.md) keep their manifests in slots
 # of their own under the build's, SLOT.helium-<version>-<commit>.shard-<n> (<commit>: the first 12
 # hex digits of the helium-linux commit the warm-up compiled), attested by the reusable workflow
@@ -407,6 +429,72 @@ pull_warm_manifests() {
     fi
 }
 
+__pull_thinlto() {
+    "$proxy" pull-file -slot "$1" -out "$2" -allow-missing -max-size "$thinlto_max_size" \
+        -timeout 20m "${_upstream[@]}" 2>&1 \
+        | tee -a "${state}/pull.log"
+}
+
+# With THINLTO_OUT: the linker's ThinLTO cache that the last build of main published for this slot
+# (README.md, "ThinLTO cache"), in SLOT.thinlto, attested by build-parts.yml on main, moved to
+# THINLTO_OUT for the build action to unpack. Whatever goes wrong, the build links without it.
+# _thinlto_status and _thinlto_note say what it found.
+pull_thinlto() {
+    local tslot="${1}.thinlto" file="${state}/thinlto.tar.zst" rc size
+
+    _thinlto_status=''
+    _thinlto_note=''
+    if [ -z "${THINLTO_OUT:-}" ]; then
+        return 0
+    fi
+    rm -f "$THINLTO_OUT"
+    if ! command -v gh > /dev/null 2>&1; then
+        _thinlto_status=unchecked
+        _thinlto_note="not loaded: gh is not installed, so it can't be verified"
+        return 0
+    fi
+    if ! RETRY_TIMES=2 retry __pull_thinlto "$tslot" "$file"; then
+        rm -f "$file"
+        _thinlto_status=unreachable
+        _thinlto_note="not fetched: the cache server did not send it"
+        warn "the ThinLTO cache of ${tslot} could not be fetched; linking without it"
+        return 0
+    fi
+    if [ ! -f "$file" ]; then
+        _thinlto_status=missing
+        _thinlto_note="none in \`${tslot}\` yet: a cold link"
+        return 0
+    fi
+    if [ "$(head -c 64 "$file")" = "$thinlto_reset_marker" ]; then
+        rm -f "$file"
+        _thinlto_status=reset
+        _thinlto_note="reset by a ThinLTO cache check that found differences: a cold link"
+        return 0
+    fi
+    rc=0
+    verify_manifest "$file" "$signer_workflow_builds" || rc=$?
+    case "$rc" in
+        0)
+            size="$(stat -c %s "$file")"
+            mkdir -p "$(dirname "$THINLTO_OUT")"
+            mv -f "$file" "$THINLTO_OUT"
+            _thinlto_status=verified
+            _thinlto_note="verified (\`${signer_workflow_builds}\` on \`${trusted_ref}\`): $((size >> 20)) MiB from \`${tslot}\`"
+            ;;
+        1)
+            _thinlto_status=unverified
+            _thinlto_note="**unverified**: not attested by \`${signer_workflow_builds}\` on \`${trusted_ref}\`; not loaded"
+            warn "the ThinLTO cache of ${tslot} failed gh attestation verify; linking without it"
+            ;;
+        *)
+            _thinlto_status=unchecked
+            _thinlto_note="**unchecked**: gh attestation verify could not reach GitHub or Sigstore; not loaded"
+            warn "the ThinLTO cache of ${tslot} could not be checked; linking without it"
+            ;;
+    esac
+    rm -f "$file"
+}
+
 cmd_start() {
     local mode="${MODE:?}" slot="${SLOT:?}" commit="${PROXY_COMMIT:-unknown}" publish=true
     local base base_note address bip serve_args rc served=false loads=()
@@ -496,8 +584,11 @@ cmd_start() {
     _warm_args=()
     _warm_count=0
     _warm_note=''
+    _thinlto_status=''
+    _thinlto_note=''
     if [ "$base" != unreachable ] && [ "$base" != corrupt ]; then
         pull_warm_manifests "$slot"
+        pull_thinlto "$slot"
     fi
 
     # REAPI on the bridge's gateway, for the container; the control endpoint (stop, stats) on the
@@ -561,6 +652,7 @@ cmd_start() {
     {
         echo "mode=${mode}"
         echo "address=${address}"
+        echo "thinlto=${_thinlto_status}"
     } >> "$output"
 
     note "### Remote compile cache · slot \`${slot}\`"
@@ -576,6 +668,9 @@ cmd_start() {
     note "| Action-cache manifest | ${base_note} |"
     if [ -n "$_warm_note" ]; then
         note "| Warm-up manifests | ${_warm_note} |"
+    fi
+    if [ -n "$_thinlto_note" ]; then
+        note "| ThinLTO cache | ${_thinlto_note} |"
     fi
     note ""
 
@@ -733,6 +828,114 @@ cmd_push() {
     delete_pki
 }
 
+# In the thinlto_publish job: the archive comes from an artifact of the run, so it is checked against
+# the digest its build job reported, then its format and slot (thinlto_cache.py check).
+cmd_thinlto_inspect() {
+    local slot="${SLOT:?}.thinlto" want="${THINLTO_SHA256:-}" have archive="${state}/thinlto.tar.zst"
+
+    if [ "${MODE:-}" != write ]; then
+        echo "::error::the cache's mode is '${MODE:-}', not write: nothing is attested"
+        return 1
+    fi
+    if ! [[ "$slot" =~ ^[A-Za-z0-9_.-]{1,64}$ ]]; then
+        echo "::error::invalid ThinLTO cache slot '${slot}'"
+        return 1
+    fi
+    if ! [[ "$want" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "::error::THINLTO_SHA256 is not one SHA-256 digest"
+        return 1
+    fi
+    if ! [[ "${THINLTO_BASE:-}" =~ ^(cold|[0-9a-f]{64})$ ]]; then
+        echo "::error::THINLTO_BASE is neither 'cold' nor the SHA-256 of a restored archive"
+        return 1
+    fi
+    install_proxy
+    # Moved, not copied: it may be gigabytes, on the runner's small disk.
+    mv -f "${THINLTO_ARCHIVE:?}" "$archive"
+    chmod 0600 "$archive"
+    have="$(sha256_of "$archive")"
+    if [ "$have" != "$want" ]; then
+        echo "::error title=SECURITY: ThinLTO cache mismatch::the archive artifact has SHA-256" \
+            "${have}, but its build job packed ${want}; it is not attested"
+        return 1
+    fi
+    echo "$slot" > "${state}/slot"
+    if ! python3 "${_base_dir}/.github/scripts/thinlto_cache.py" check "$archive" "$slot"; then
+        echo "::error::the ThinLTO cache archive is not what thinlto_cache.py packs; it is not attested"
+        note "ThinLTO cache archive **rejected**: not attested, not published."
+        return 1
+    fi
+    echo "archive=${archive}" >> "$output"
+}
+
+__stat_thinlto() {
+    "$proxy" stat-file -slot "$1" -allow-missing -timeout 2m "${_upstream[@]}"
+}
+
+# Replaces SLOT.thinlto only if it still holds what this build started from (THINLTO_BASE, checked
+# by thinlto-inspect): the archive it restored, by SHA-256, or anything at all after a cold link.
+# A build that restored an archive which a check then reset (or which a newer build replaced)
+# must not put the entries it read from it back. stat-file reads the pointer only; the server is
+# untrusted, so this keeps honest builds apart and proves nothing.
+cmd_thinlto_push() {
+    local slot base="${THINLTO_BASE:?}" current
+
+    mask_endpoint
+    slot="$(cat "${state}/slot")"
+    write_pki
+    if [ "$base" != cold ]; then
+        if ! current="$(RETRY_TIMES=2 retry __stat_thinlto "$slot")"; then
+            warn "could not read ${slot}; not publishing this build's ThinLTO cache"
+            note "Not published: \`${slot}\` could not be read to compare."
+            note ""
+            delete_pki
+            return 0
+        fi
+        current="$(printf '%s\n' "$current" | sed -n 's/^present .* sha256=\([0-9a-f]\{64\}\)$/\1/p' | tail -n 1)"
+        if [ "$current" != "$base" ]; then
+            warn "${slot} changed since this build restored it (a check reset it, or a newer build" \
+                "published); not publishing this build's ThinLTO cache"
+            note "Not published: \`${slot}\` no longer holds the archive this build restored" \
+                "(\`${base:0:12}\`; now \`${current:-something else}\`)."
+            note ""
+            delete_pki
+            return 0
+        fi
+    fi
+    if RETRY_TIMES=3 retry "$proxy" push-file -slot "$slot" -in "${state}/thinlto.tar.zst" \
+            -timeout 30m "${_upstream[@]}" | tee "${state}/push.log"; then
+        note "Published: \`$(grep '^pushed ' "${state}/push.log" | tail -n 1)\`"
+    else
+        warn "could not publish the ThinLTO cache; the next build starts from the one before"
+        note "Publishing the ThinLTO cache failed; the slot keeps the one before."
+    fi
+    note ""
+    delete_pki
+}
+
+# The reset job of thinlto-check.yml: the build's link with the ThinLTO cache gave other bytes than
+# one without it, so the slot gets the reset marker (see thinlto_reset_marker).
+cmd_thinlto_reset() {
+    local slot="${SLOT:?}.thinlto"
+
+    if ! [[ "$slot" =~ ^[A-Za-z0-9_.-]{1,64}$ ]]; then
+        echo "::error::invalid ThinLTO cache slot '${slot}'"
+        return 1
+    fi
+    mask_endpoint
+    install_proxy
+    printf '%s' "$thinlto_reset_marker" > "${state}/thinlto.reset"
+    write_pki
+    if ! RETRY_TIMES=3 retry "$proxy" push-file -slot "$slot" -in "${state}/thinlto.reset" \
+            -timeout 5m "${_upstream[@]}"; then
+        delete_pki
+        echo "::error::could not reset ${slot}: the next builds may link with the cache that changed the output"
+        return 1
+    fi
+    delete_pki
+    note "\`${slot}\` reset: the next builds link cold until one publishes a new ThinLTO cache."
+}
+
 cmd_cleanup() {
     local pid i
 
@@ -746,7 +949,7 @@ cmd_cleanup() {
         kill -9 "$pid" 2>/dev/null || true
     fi
     rm -rf "$state" "$proxy_build" "${RUNNER_TEMP}/zelium-reapi-download" \
-        "${RUNNER_TEMP}/zelium-reapi-manifest"
+        "${RUNNER_TEMP}/zelium-reapi-manifest" "${RUNNER_TEMP}/zelium-thinlto-archive"
 }
 
 case "${1:-}" in
@@ -757,9 +960,12 @@ case "${1:-}" in
     stop) cmd_stop ;;
     inspect) cmd_inspect ;;
     push) cmd_push ;;
+    thinlto-inspect) cmd_thinlto_inspect ;;
+    thinlto-push) cmd_thinlto_push ;;
+    thinlto-reset) cmd_thinlto_reset ;;
     cleanup) cmd_cleanup ;;
     *)
-        echo "usage: $0 check|fetch|build|start|stop|inspect|push|cleanup" >&2
+        echo "usage: $0 check|fetch|build|start|stop|inspect|push|thinlto-inspect|thinlto-push|thinlto-reset|cleanup" >&2
         exit 2
         ;;
 esac

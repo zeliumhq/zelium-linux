@@ -37,6 +37,13 @@ inputs:
       left in the slots <slot>.helium-<key>.shard-<n>. Empty: none
     required: false
     default: ""
+  thinlto-out:
+    description: >-
+      Where to put the linker's ThinLTO cache of the slot (<slot>.thinlto) when build-parts.yml on
+      main attested it, for the build action to unpack (README.md, "ThinLTO cache"). Empty: not
+      looked for
+    required: false
+    default: ""
   proxy-commit:
     description: "The proxy job's commit output, for the summary"
     required: false
@@ -65,6 +72,11 @@ outputs:
   address:
     description: "Where siso reaches the proxy: <bridge gateway>:PORT, a private IPv4 address"
     value: ${{ steps.start.outcome == 'success' && steps.start.outputs.address || '' }}
+  thinlto:
+    description: >-
+      With thinlto-out: 'verified' when the ThinLTO cache is there, else missing, unverified,
+      unchecked or unreachable; empty when not looked for
+    value: ${{ steps.start.outcome == 'success' && steps.start.outputs.thinlto || '' }}
 
 runs:
   using: composite
@@ -103,6 +115,7 @@ runs:
         PROXY_COMMIT: ${{ inputs.proxy-commit }}
         SIGNER_WORKFLOW: ${{ inputs.signer-workflow }}
         WARM_KEY: ${{ inputs.warm-key }}
+        THINLTO_OUT: ${{ inputs.thinlto-out }}
         ZELIUM_CACHE_ENDPOINT: ${{ inputs.endpoint }}
         ZELIUM_CACHE_CA_CERT: ${{ inputs.ca-cert }}
         ZELIUM_CACHE_CLIENT_CERT: ${{ inputs.client-cert }}

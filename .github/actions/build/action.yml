@@ -61,6 +61,16 @@ inputs:
     default: ""
 
 outputs:
+  thinlto:
+    description: "'true' when this part uploaded the linker's ThinLTO cache for thinlto_publish"
+    value: ${{ steps.thinlto-upload.outcome == 'success' && 'true' || 'false' }}
+  thinlto-sha256:
+    description: "The SHA-256 of that archive"
+    value: ${{ steps.thinlto-upload.outcome == 'success' && steps.thinlto.outputs.sha256 || '' }}
+  thinlto-base:
+    description: >-
+      The SHA-256 of the ThinLTO cache archive this build restored and linked with, else 'cold'
+    value: ${{ steps.thinlto-upload.outcome == 'success' && steps.thinlto.outputs.base || '' }}
   status:
     description: "'running' if the build isn't complete, 'completed' if it is"
     value: ${{ steps.build.outputs.status }}
@@ -130,6 +140,22 @@ runs:
           echo "::warning::no Helium version and commit in build/release.env; not looking for warm-up manifests"
         fi
 
+    # The linker's ThinLTO cache (README.md, "ThinLTO cache"): looked for once per build, by the
+    # first part that compiles; the tree carries what it restored to the parts after it. x86_64
+    # only, the one architecture that build.yml's thinlto_check checks.
+    - name: Look for the ThinLTO cache
+      id: thinlto-want
+      if: >-
+        ${{ inputs.step != 'prepare' && inputs.cache != 'off' && inputs.proxy-sha256 != ''
+        && env.ARCH == 'x86_64' }}
+      shell: bash
+      run: |
+        if [ -e build/.thinlto-restored ] || [ -L build/.thinlto-restored ]; then
+          echo "out=" >> "$GITHUB_OUTPUT"
+        else
+          echo "out=${RUNNER_TEMP}/zelium-thinlto/restore.tar.zst" >> "$GITHUB_OUTPUT"
+        fi
+
     # Only around the compile: the prepare step only needs use_remoteexec in its GN args. Only a
     # GitHub-hosted runner writes: build-parts.yml's cache_part jobs attest nothing else.
     - name: Start the remote cache
@@ -142,10 +168,50 @@ runs:
         proxy-sha256: ${{ inputs.proxy-sha256 }}
         proxy-commit: ${{ inputs.proxy-commit }}
         warm-key: ${{ steps.helium.outputs.key }}
+        thinlto-out: ${{ steps.thinlto-want.outputs.out }}
         endpoint: ${{ inputs.cache-endpoint }}
         ca-cert: ${{ inputs.cache-ca-cert }}
         client-cert: ${{ inputs.cache-client-cert }}
         client-key: ${{ inputs.cache-client-key }}
+
+    # Unpacked only when its salt is this tree's link configuration (thinlto_cache.py). Never
+    # fails the build: without it, the link generates every module itself.
+    - name: Restore the ThinLTO cache
+      if: ${{ steps.thinlto-want.outputs.out != '' && steps.cache.outputs.mode != 'off' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        ARCHIVE: ${{ steps.thinlto-want.outputs.out }}
+        STATUS: ${{ steps.cache.outputs.thinlto }}
+        SLOT: ${{ inputs.cache-slot }}
+      run: |
+        # build/.thinlto-restored: whether this build links with a restored cache, and which
+        # (by SHA-256: thinlto_publish replaces only that one), for the parts after this one.
+        base=cold
+        if [ "$STATUS" = verified ] && [ -f "$ARCHIVE" ]; then
+          sha="$(sha256sum "$ARCHIVE" | cut -d ' ' -f 1)"
+          if python3 .github/scripts/thinlto_cache.py restore "$ARCHIVE" "${SLOT}.thinlto" \
+              build/src/out/Default | tee "${RUNNER_TEMP}/zelium-thinlto-restore.log"; then
+            if grep -qx 'status=restored' "${RUNNER_TEMP}/zelium-thinlto-restore.log"; then
+              base="restored ${sha}"
+            fi
+          fi
+        else
+          echo "No ThinLTO cache to restore (${STATUS:-not looked for})"
+        fi
+        rm -f "$ARCHIVE" build/.thinlto-restored
+        echo "$base" > build/.thinlto-restored
+
+    # Sets the entries' times back, so that the pack step after the compile can tell which ones
+    # this part's links read or wrote: only those go to the next build.
+    - name: Mark the ThinLTO cache
+      id: thinlto-mark
+      if: ${{ steps.thinlto-want.outcome == 'success' && steps.cache.outputs.mode == 'write' }}
+      continue-on-error: true
+      shell: bash
+      run: |
+        mkdir -p "${RUNNER_TEMP}/zelium-thinlto"
+        python3 .github/scripts/thinlto_cache.py mark build/src/out/Default "${RUNNER_TEMP}/zelium-thinlto/mark.json"
 
     # A GitHub-hosted job is cancelled 6 hours in, which ends the chain. The compile stops 5 h 15 min
     # into the job at the latest (and after 5 hours of compiling): normally the steps before take
@@ -186,9 +252,43 @@ runs:
         build-ok: ${{ steps.build.outcome == 'success' }}
         part: ${{ inputs.part }}
 
+    # The part that linked hands the entries its links read or wrote to build-parts.yml's
+    # thinlto_publish job, which runs no build code, to check, attest and publish.
+    - name: Pack the ThinLTO cache
+      id: thinlto
+      if: >-
+        ${{ steps.build.outputs.status == 'completed' && steps.cache.outputs.mode == 'write'
+        && steps.cache-stop.outcome == 'success' && steps.thinlto-mark.outcome == 'success' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        SLOT: ${{ inputs.cache-slot }}
+      run: |
+        base=cold
+        if [ -f build/.thinlto-restored ] && [ ! -L build/.thinlto-restored ]; then
+          base="$(head -c 100 build/.thinlto-restored | sed -n 's/^restored \([0-9a-f]\{64\}\)$/\1/p')"
+          base="${base:-cold}"
+        fi
+        echo "base=${base}" >> "$GITHUB_OUTPUT"
+        python3 .github/scripts/thinlto_cache.py pack build/src/out/Default \
+          "${RUNNER_TEMP}/zelium-thinlto/mark.json" ".github/cache/thinlto-${ARCH}.tar.zst" "${SLOT}.thinlto"
+
+    - name: Upload the ThinLTO cache
+      id: thinlto-upload
+      if: ${{ steps.thinlto.outcome == 'success' && steps.thinlto.outputs.sha256 != '' }}
+      continue-on-error: true
+      uses: ./.github/actions/upload-artifact
+      with:
+        name: zelium-thinlto-${{ env.ARCH }}
+        path: .github/cache/thinlto-${{ env.ARCH }}.tar.zst
+        retention-days: 1
+        compression-level: 0
+
     - name: Export build cache
       shell: bash
-      run: bash ./.github/scripts/export-cache.sh
+      run: |
+        rm -f ".github/cache/thinlto-${ARCH}.tar.zst"
+        bash ./.github/scripts/export-cache.sh
 
     - name: Upload build cache
       uses: ./.github/actions/upload-artifact

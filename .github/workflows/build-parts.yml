@@ -43,6 +43,27 @@ on:
         required: false
         type: boolean
         default: true
+      thinlto-check:
+        description: >-
+          Whether build.yml's thinlto_check links helium again without the ThinLTO cache and
+          compares (README.md, "ThinLTO cache"): auto, always or never
+        required: false
+        type: string
+        default: auto
+      repro:
+        description: >-
+          A build from nothing, to compare with a cached one: the same GN args, but a slot of its
+          own that holds no manifest, warm-up or ThinLTO cache, read-only
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      thinlto-check:
+        description: "'true' when build.yml's thinlto_check should check this build's link"
+        value: ${{ jobs.thinlto_plan.outputs.check }}
+      proxy-sha256:
+        description: "The proxy job's sha256 output, for build.yml's thinlto_check"
+        value: ${{ jobs.proxy.outputs.sha256 }}
     secrets:
       ZELIUM_REPO_TOKEN:
         required: false
@@ -73,10 +94,12 @@ env:
   # without the cache.
   ZELIUM_CACHE: >-
     ${{ (!inputs.use-cache || inputs.zelium-ref != '') && 'off'
-    || (github.ref == 'refs/heads/main'
+    || (github.ref == 'refs/heads/main' && !inputs.repro
         && contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on))
        && 'write' || 'read' }}
-  ZELIUM_CACHE_SLOT: ${{ format('linux-{0}-official{1}', inputs.arch, !inputs.pgo && '-nopgo' || '') }}
+  ZELIUM_CACHE_SLOT: >-
+    ${{ format('linux-{0}-official{1}{2}', inputs.arch, !inputs.pgo && '-nopgo' || '',
+    inputs.repro && '-repro' || '') }}
 
 jobs:
   proxy:
@@ -159,6 +182,9 @@ jobs:
       status: ${{ steps.build.outputs.status }}
       manifest: ${{ steps.build.outputs.manifest }}
       manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
+      thinlto: ${{ steps.build.outputs.thinlto }}
+      thinlto-sha256: ${{ steps.build.outputs.thinlto-sha256 }}
+      thinlto-base: ${{ steps.build.outputs.thinlto-base }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -233,6 +259,9 @@ jobs:
       status: ${{ steps.build.outputs.status }}
       manifest: ${{ steps.build.outputs.manifest }}
       manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
+      thinlto: ${{ steps.build.outputs.thinlto }}
+      thinlto-sha256: ${{ steps.build.outputs.thinlto-sha256 }}
+      thinlto-base: ${{ steps.build.outputs.thinlto-base }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -304,6 +333,9 @@ jobs:
       status: ${{ steps.build.outputs.status }}
       manifest: ${{ steps.build.outputs.manifest }}
       manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
+      thinlto: ${{ steps.build.outputs.thinlto }}
+      thinlto-sha256: ${{ steps.build.outputs.thinlto-sha256 }}
+      thinlto-base: ${{ steps.build.outputs.thinlto-base }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -375,6 +407,9 @@ jobs:
       status: ${{ steps.build.outputs.status }}
       manifest: ${{ steps.build.outputs.manifest }}
       manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
+      thinlto: ${{ steps.build.outputs.thinlto }}
+      thinlto-sha256: ${{ steps.build.outputs.thinlto-sha256 }}
+      thinlto-base: ${{ steps.build.outputs.thinlto-base }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -446,6 +481,9 @@ jobs:
       status: ${{ steps.build.outputs.status }}
       manifest: ${{ steps.build.outputs.manifest }}
       manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
+      thinlto: ${{ steps.build.outputs.thinlto }}
+      thinlto-sha256: ${{ steps.build.outputs.thinlto-sha256 }}
+      thinlto-base: ${{ steps.build.outputs.thinlto-base }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -517,6 +555,9 @@ jobs:
       status: ${{ steps.build.outputs.status }}
       manifest: ${{ steps.build.outputs.manifest }}
       manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
+      thinlto: ${{ steps.build.outputs.thinlto }}
+      thinlto-sha256: ${{ steps.build.outputs.thinlto-sha256 }}
+      thinlto-base: ${{ steps.build.outputs.thinlto-base }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -588,6 +629,9 @@ jobs:
       status: ${{ steps.build.outputs.status }}
       manifest: ${{ steps.build.outputs.manifest }}
       manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
+      thinlto: ${{ steps.build.outputs.thinlto }}
+      thinlto-sha256: ${{ steps.build.outputs.thinlto-sha256 }}
+      thinlto-base: ${{ steps.build.outputs.thinlto-base }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -659,6 +703,9 @@ jobs:
       status: ${{ steps.build.outputs.status }}
       manifest: ${{ steps.build.outputs.manifest }}
       manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
+      thinlto: ${{ steps.build.outputs.thinlto }}
+      thinlto-sha256: ${{ steps.build.outputs.thinlto-sha256 }}
+      thinlto-base: ${{ steps.build.outputs.thinlto-base }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -730,6 +777,9 @@ jobs:
       status: ${{ steps.build.outputs.status }}
       manifest: ${{ steps.build.outputs.manifest }}
       manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
+      thinlto: ${{ steps.build.outputs.thinlto }}
+      thinlto-sha256: ${{ steps.build.outputs.thinlto-sha256 }}
+      thinlto-base: ${{ steps.build.outputs.thinlto-base }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -801,6 +851,9 @@ jobs:
       status: ${{ steps.build.outputs.status }}
       manifest: ${{ steps.build.outputs.manifest }}
       manifest-sha256: ${{ steps.build.outputs.manifest-sha256 }}
+      thinlto: ${{ steps.build.outputs.thinlto }}
+      thinlto-sha256: ${{ steps.build.outputs.thinlto-sha256 }}
+      thinlto-base: ${{ steps.build.outputs.thinlto-base }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -855,6 +908,83 @@ jobs:
           ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
           client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
           client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+
+  # The linker's ThinLTO cache (README.md, "ThinLTO cache"): the part that linked packed the entries
+  # its links read or wrote; this job (GitHub-hosted, no build code) checks the archive against the
+  # digest that part reported, attests it and publishes it to <slot>.thinlto, for the next build.
+  # Only for a write build, like the cache_part jobs.
+  thinlto_publish:
+    name: Publish the ThinLTO cache
+    needs: [proxy, build_part_01, build_part_02, build_part_03, build_part_04, build_part_05, build_part_06, build_part_07, build_part_08, build_part_09, build_part_10]
+    if: >-
+      ${{ !cancelled() && contains(needs.*.outputs.thinlto, 'true')
+      && needs.proxy.outputs.sha256 != '' && inputs.use-cache && inputs.zelium-ref == ''
+      && github.ref == 'refs/heads/main' && !inputs.repro
+      && contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/actions/thinlto-publish/
+            /.github/actions/download-artifact/
+            /.github/scripts/reapi-cache.sh
+            /.github/scripts/thinlto_cache.py
+            /scripts/retry.sh
+          sparse-checkout-cone-mode: false
+      # Only the part that linked reports a digest, so the joined outputs are that one digest.
+      - uses: ./.github/actions/thinlto-publish
+        with:
+          mode: ${{ env.ZELIUM_CACHE }}
+          slot: ${{ env.ZELIUM_CACHE_SLOT }}
+          proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
+          archive-sha256: ${{ join(needs.*.outputs.thinlto-sha256, '') }}
+          base: ${{ join(needs.*.outputs.thinlto-base, '') }}
+          endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+
+  # Whether build.yml's thinlto_check links this build's helium once more without the ThinLTO cache
+  # and compares (.github/scripts/thinlto-plan.sh): only a build that linked with a restored cache,
+  # until three checks in a row passed, then weekly. Reads earlier runs' jobs only; x86_64 write
+  # builds only.
+  thinlto_plan:
+    name: Plan the ThinLTO cache check
+    needs: [build_part_01, build_part_02, build_part_03, build_part_04, build_part_05, build_part_06, build_part_07, build_part_08, build_part_09, build_part_10]
+    if: >-
+      ${{ !cancelled() && inputs.use-cache && inputs.zelium-ref == '' && inputs.arch == 'x86_64'
+      && github.ref == 'refs/heads/main' && !inputs.repro
+      && contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      check: ${{ steps.plan.outputs.check }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/scripts/thinlto-plan.sh
+          sparse-checkout-cone-mode: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          THINLTO_CHECK: ${{ inputs.thinlto-check }}
+          # Only the part that linked reports it: the SHA-256 of the archive it restored, or cold.
+          THINLTO_BASE: ${{ join(needs.*.outputs.thinlto-base, '') }}
+        run: bash ./.github/scripts/thinlto-plan.sh
 
   # The part that completed the build succeeded, and none failed.
   package:
@@ -922,11 +1052,14 @@ jobs:
         with:
           subject-checksums: ${{ runner.temp }}/checksums.txt
 
-  # Only once packaging worked: until then "Re-run failed jobs" can package the tree again.
+  # Only once packaging worked: until then "Re-run failed jobs" can package the tree again. A build
+  # that build.yml's thinlto_check links again leaves the tree to that job, which deletes it.
   cleanup:
     name: Delete the build tree
-    needs: package
-    if: ${{ !cancelled() && needs.package.result == 'success' }}
+    needs: [package, thinlto_plan]
+    if: >-
+      ${{ !cancelled() && needs.package.result == 'success'
+      && needs.thinlto_plan.outputs.check != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
