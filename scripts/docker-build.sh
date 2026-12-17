@@ -80,11 +80,33 @@ if [ -d "${_base_dir}/${_generated%/generated}" ]; then
     _mounts+=(-v "${_base_dir}/${_generated}:/repo/${_generated}")
 fi
 
+# On a GitHub-hosted runner with the swap that setup-swap.sh adds (8 GiB or more), the container
+# gets the runner's memory but ZELIUM_HOST_MEM_RESERVE_MB (default 1536), and swap without a
+# limit: when the links run memory out, the kernel then swaps the build's pages, not those of the
+# runner's agent, the cache proxy and Docker. Without that the agent stopped answering GitHub in
+# the links of a warm build twice, and the job ended as "The hosted runner lost communication
+# with the server". The steps without that swap (preparing the tree) keep all of the memory.
+_limits=()
+if [ "${_runner_environment:-}" = github-hosted ]; then
+    _mem_total_mb="$(awk '$1 == "MemTotal:" { print int($2 / 1024) }' /proc/meminfo)"
+    _swap_total_mb="$(awk '$1 == "SwapTotal:" { print int($2 / 1024) }' /proc/meminfo)"
+    _mem_reserve_mb="${ZELIUM_HOST_MEM_RESERVE_MB:-1536}"
+    if [[ "$_mem_total_mb" =~ ^[0-9]+$ && "$_swap_total_mb" =~ ^[0-9]+$ \
+        && "$_mem_reserve_mb" =~ ^[0-9]{1,6}$ ]]; then
+        _mem_reserve_mb=$((10#$_mem_reserve_mb))
+        if [ "$_swap_total_mb" -ge 8192 ] && [ "$_mem_total_mb" -ge $((4 * _mem_reserve_mb)) ]; then
+            _limits=(--memory="$((_mem_total_mb - _mem_reserve_mb))m" --memory-swap=-1)
+            echo "container memory: ${_limits[0]#--memory=} of ${_mem_total_mb}m, swap unlimited"
+        fi
+    fi
+fi
+
 _build_start=$(date)
 echo "docker build start at ${_build_start}"
 
 cd "${_base_dir}" && docker run --rm -i \
     -u "${_user_uidgid}" \
+    "${_limits[@]}" \
     "${_network[@]}" \
     "${_mounts[@]}" \
     "${_gha_mount[@]}" \
