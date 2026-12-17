@@ -27,7 +27,7 @@ on:
         required: true
         type: number
       shards:
-        description: "How many shards the compiles are split into, at most 8"
+        description: "How many shards the compiles are split into, at most 16"
         required: true
         type: number
       warm-key:
@@ -90,8 +90,9 @@ jobs:
             echo "::error::'${KEY}' is not <Helium version>-<12 hex digits>"
             exit 1
           fi
-          if ! [[ "$SHARDS" =~ ^[1-8]$ && "$SHARD" =~ ^[1-8]$ ]] || [ "$SHARD" -gt "$SHARDS" ]; then
-            echo "::error::shard ${SHARD} of ${SHARDS}: need 1 <= shard <= shards <= 8"
+          if ! [[ "$SHARDS" =~ ^([1-9]|1[0-6])$ && "$SHARD" =~ ^([1-9]|1[0-6])$ ]] \
+              || [ "$SHARD" -gt "$SHARDS" ]; then
+            echo "::error::shard ${SHARD} of ${SHARDS}: need 1 <= shard <= shards <= 16"
             exit 1
           fi
 

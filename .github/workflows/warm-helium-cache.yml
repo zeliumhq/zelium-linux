@@ -25,10 +25,12 @@ on:
         required: true
         type: string
       shards:
-        description: "How many parallel jobs to split the compiles into, 1 to 8"
+        description: >-
+          How many parallel jobs to split the compiles into, 1 to 16. The organization runs at most
+          20 jobs at a time (all its repositories together); more shards than free slots just wait
         required: false
         type: number
-        default: 8
+        default: 12
 
 # Every job asks for its own.
 permissions:
@@ -75,13 +77,13 @@ jobs:
             echo "::error::'${TAG}' is not a Helium release tag (A.B.C.D)"
             exit 1
           fi
-          # linux-x86_64-official.helium-<tag>-<12 hex>.shard-N has to fit the proxy's 64 characters.
-          if [ "${#TAG}" -gt 14 ]; then
-            echo "::error::'${TAG}' is longer than the 14 characters a warm-up slot has room for"
+          # linux-x86_64-official.helium-<tag>-<12 hex>.shard-NN has to fit the proxy's 64 characters.
+          if [ "${#TAG}" -gt 13 ]; then
+            echo "::error::'${TAG}' is longer than the 13 characters a warm-up slot has room for"
             exit 1
           fi
-          if ! [[ "$SHARDS" =~ ^[1-8]$ ]]; then
-            echo "::error::shards must be a whole number from 1 to 8, not '${SHARDS}'"
+          if ! [[ "$SHARDS" =~ ^([1-9]|1[0-6])$ ]]; then
+            echo "::error::shards must be a whole number from 1 to 16, not '${SHARDS}'"
             exit 1
           fi
 

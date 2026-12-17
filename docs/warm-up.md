@@ -10,7 +10,7 @@ to it, so that the official build of the ported zelium starts warm.
 Cloudflare Worker (new imputnet/helium-linux release)
   └─ dispatch warm-helium-cache.yml on main, helium-tag=A.B.C.D
        check ─┬─ proxy ─────────────┐
-              └─ prep (≈40 min) ────┴─ shard 1..8 (compile ≤ 5 h 15 min, publish) ─ summary, cleanup
+              └─ prep (≈40 min) ────┴─ shard 1..12 (compile ≤ 5 h 15 min, publish) ─ summary, cleanup
 meanwhile: an agent ports zelium to the release, then the official build.yml runs on the warm cache
 ```
 
@@ -60,12 +60,18 @@ the compiles that include a file whose patch didn't apply, or that the port chan
 `chromedriver`, takes the remote-cacheable compiles (siso's `clang_unix.star` rules: C, C++,
 Objective-C, with clang from `third_party/llvm-build`) and gives each to shard
 `sha256(output path) mod shards + 1`. The split doesn't depend on the order of the graph or on
-other targets, so it's stable across runs and disjoint, and with ~47 000 compiles each of 8
-shards gets 12.5 % ± 2 %. Each shard asks siso for its compiles' outputs only (`-k 0`, so a
+other targets, so it's stable across runs and disjoint, and with ~47 000 compiles the shards come
+out within a few per cent of each other (12 shards: 3 765 to 4 030 compiles, −4 % to +3 % of the
+mean; 8: ±2 %). Each shard asks siso for its compiles' outputs only (`-k 0`, so a
 compile broken by a half-applied zelium doesn't stop the rest), in runs of at most 1 MB of
 arguments; codegen steps they need run in every shard, locally.
 
-Limits it keeps to: 8 shards + prep + proxy stay under the free plan's 20 concurrent jobs;
+Limits it keeps to: the free plan runs at most 20 jobs at a time across the whole `zeliumhq`
+organization (every repository together); jobs over that wait in a queue, they don't fail. The
+default of 12 shards (`shards`, 1 to 16) leaves room for a Windows build and pull requests; when a
+Windows warm-up runs at the same time (the Worker dispatches both), the two should stay under
+about 18 together. Each shard costs ~30 minutes of fixed work (downloading and unpacking the tree,
+the codegen steps its compiles need), so past ~12 shards more runners save little.
 `ubuntu-latest` has 4 cores and 16 GB (swap is added as in the official build); each shard is one
 runner, one proxy, one upstream connection pool, far below HAProxy's 128 connections per IP. A
 shard stops compiling 5 h 15 min into its job and still publishes what it compiled.
@@ -89,7 +95,7 @@ gh attestation verify ac.zst --repo zeliumhq/zelium-linux \
 
 The official build's parts read `HELIUM_VERSION` and `HELIUM_LINUX_COMMIT` from
 `build/release.env` (as data), and `reapi-cache-start` (`WARM_KEY`) pulls the slots
-`<slot>.helium-<key>.shard-1` to `-8`, verifies each against that signer, and hands the ones that
+`<slot>.helium-<key>.shard-1` to `-16`, verifies each against that signer, and hands the ones that
 pass to the proxy with `-load-ac-slot SLOT=PATH`. The commit in the key means that only a warm-up
 of exactly the Helium the build compiles counts: if the release's tag moves after a warm-up, the
 build ignores what that warm-up compiled. The proxy loads such a manifest only if its slot is the build's slot

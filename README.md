@@ -279,7 +279,7 @@ checked. `use-cache: false` in `build.yml` builds without any of it.
 `warm-helium-cache.yml` (input `helium-tag`, a published release of imputnet/helium-linux; runs
 on `main` only) prepares the tree as the official build would with the pinned zelium on that
 release, zelium's patches applied file by file at `--fuzz=0`, and compiles its ~47 000 C/C++
-compiles in up to 8 parallel GitHub-hosted shards. Each shard's manifest goes to its own slot,
+compiles in parallel GitHub-hosted shards (12 by default, up to 16). Each shard's manifest goes to its own slot,
 `linux-x86_64-official.helium-<version>-<commit>.shard-<n>` (`<commit>`: 12 hex digits of the
 helium-linux commit), attested by `warm-helium-shard.yml` on `main`
 (the same kind of GitHub-hosted job without build code as `cache_part_NN`). An official build of

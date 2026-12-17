@@ -62,7 +62,7 @@ signer_workflow=build-parts.yml
 # SIGNER_WORKFLOW=warm-helium-shard.yml; a build loads them all with WARM_KEY=<version>-<commit>
 # of its own tree, so only a warm-up of exactly that Helium commit counts.
 warm_signer_workflow=warm-helium-shard.yml
-warm_max_shards=8
+warm_max_shards=16
 
 # The proxy's code comes from zelium's main branch, never from the zelium-ref a build is of.
 proxy_repo=zeliumhq/zelium
@@ -346,7 +346,7 @@ __start_failed() {
 }
 
 # With WARM_KEY (<version>-<commit>, a build of that Helium): pulls the manifests that a cache
-# warm-up left in the slots under this job's, SLOT.helium-WARM_KEY.shard-1 to -8, and keeps each
+# warm-up left in the slots under this job's, SLOT.helium-WARM_KEY.shard-1 to -16, and keeps each
 # that warm-helium-shard.yml on main attested, as -load-ac-slot arguments in the array _warm_args.
 # Neither a missing nor an unverified one stops anything: the build just has fewer hits. Once the
 # server or GitHub can't be asked, it stops looking. _warm_count and _warm_note say what it found,
