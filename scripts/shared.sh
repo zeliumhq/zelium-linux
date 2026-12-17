@@ -6,7 +6,8 @@
 #   2. Helium: pruned binaries, its patch series with its chromium/ files, its resources (icons)
 #      and its version numbers in chrome/VERSION
 #   3. zelium: its patches/series, strictly (patch --fuzz=0), and its chromium/ files, the way
-#      zelium's scripts/remote.sh applies them to its development builds
+#      zelium's scripts/remote.sh applies them to its development builds, then its logo over
+#      Helium's (zelium's scripts/apply_branding.py, for a zelium that has it)
 #   4. Helium's domain substitution, then the translations: Helium's and zelium's own through
 #      zelium's scripts/apply_i18n.py, or Helium's i18n_apply.py for a zelium without it
 #   5. GN args: Helium's flags.gn, helium-linux's flags.linux.gn, then flags.zelium.gn
@@ -56,6 +57,7 @@ setup_paths() {
     _src_dir="${_build_dir}/src"
     _out_dir="${_src_dir}/out/Default"
     _release_info="${_build_dir}/release.env"
+    _icons_dir="${_build_dir}/icons"
     _pgo_profile="chrome/build/pgo_profiles/helium.profdata"
 
     mkdir -p "${_dl_cache}"
@@ -157,6 +159,30 @@ zelium_patches() {
     fi
 
     touch "${_src_dir}/.zelium-patched.stamp"
+}
+
+# zelium's logo over the one Helium's resources put in (zelium's docs/branding.md), from the list
+# in zelium/branding/resources.txt. Without a stamp: helium_resources copies Helium's logo in
+# again on every run, and apply_branding.py writes a file only when its content differs, so a run
+# that changes nothing rebuilds nothing. The app icon in each size zelium draws (the sizes of
+# zelium's scripts/pack, 22 px included) goes to build/icons for scripts/package.sh, which runs
+# without the submodules: a panel then shows the drawing made for its size instead of scaling
+# down the 256 px one. A zelium without apply_branding.py keeps Helium's logo, and the packages
+# the build's product_logo_256.png only.
+zelium_branding() {
+    local size
+
+    rm -rf "${_icons_dir}" || return
+    if [ ! -f "${_zelium_dir}/scripts/apply_branding.py" ]; then
+        return 0
+    fi
+
+    python3 "${_zelium_dir}/scripts/apply_branding.py" "${_src_dir}" || return
+
+    mkdir -p "${_icons_dir}" || return
+    for size in 16 22 24 32 48 64 128 256; do
+        cp "${_zelium_dir}/branding/png/product_logo_${size}.png" "${_icons_dir}/" || return
+    done
 }
 
 apply_domsub() {
@@ -373,6 +399,7 @@ prepare_tree() {
     helium_resources || return
     helium_version || return
     zelium_patches || return
+    zelium_branding || return
     apply_domsub || return
     apply_translations || return
     fetch_pgo_profile "$with_pgo" || return

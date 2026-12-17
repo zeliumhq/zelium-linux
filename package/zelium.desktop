@@ -120,7 +120,7 @@ Categories=Network;WebBrowser;
 # The window class the wrappers give the browser (HELIUM_DESKTOP=zelium.desktop).
 StartupWMClass=zelium
 MimeType=application/pdf;application/rdf+xml;application/rss+xml;application/xhtml+xml;application/xhtml_xml;application/xml;image/gif;image/jpeg;image/png;image/webp;text/html;text/xml;x-scheme-handler/http;x-scheme-handler/https;
-Actions=new-window;new-private-window;
+Actions=new-window;new-private-window;quit;
 
 [Desktop Action new-window]
 Name=New Window
@@ -227,3 +227,9 @@ Name[vi]=Cửa sổ ẩn danh mới
 Name[zh_CN]=新建隐身窗口
 Name[zh_TW]=新增無痕式視窗
 Exec=zelium --incognito
+
+# Asks a running Zelium to quit, with the background process of Startup boost (zelium's
+# docs/startup-boost.md), as the Quit item of its menu does.
+[Desktop Action quit]
+Name=Quit Zelium
+Exec=zelium --zelium-quit

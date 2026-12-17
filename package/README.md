@@ -10,7 +10,8 @@ What `scripts/package.sh` produces, and what another package of zelium should ke
 | Browser binary | `helium` (zelium's branding.patch keeps Helium's binary name) |
 | Desktop file | `zelium.desktop` |
 | Window class / Wayland app id | `zelium` |
-| Icon | `zelium` (the build's `product_logo_256.png`, Helium's logo until zelium has its own) |
+| Icon | `zelium` in hicolor at 16, 22, 24, 32, 48, 64, 128 and 256 px: zelium's lotus, from its `branding/png/` (`product_logo_<size>.png` next to the binary in the tarball) |
+| Desktop actions | New Window, New Incognito Window, Quit Zelium (`--zelium-quit`, which also ends Startup boost's background process) |
 | AppStream id | `io.github.zeliumhq.zelium` |
 | Install prefix | `/opt/zelium` |
 | Package | `zelium-bin` (built from this repository's binaries) |

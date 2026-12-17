@@ -71,6 +71,32 @@ if [ ${#_missing[@]} -gt 0 ]; then
     exit 1
 fi
 
+# The app icon in each size zelium draws, which scripts/shared.sh (zelium_branding) put in
+# build/icons: product_logo_<size>.png, each a PNG of that size. They go next to the binary, as
+# Chrome's packages have theirs, and into hicolor (AppImage, .deb). A build of a zelium without
+# them ships the build's product_logo_256.png only, as before.
+_icons=()
+_bad_icons=()
+if [ -d "$_build_dir/icons" ] && [ ! -L "$_build_dir/icons" ]; then
+    for icon in "$_build_dir/icons"/*; do
+        [ -e "$icon" ] || [ -L "$icon" ] || continue
+        name="$(basename "$icon")"
+        size="${name#product_logo_}"
+        size="${size%.png}"
+        if [[ "$name" =~ ^product_logo_[0-9]+\.png$ ]] && [ -f "$icon" ] && [ ! -L "$icon" ] \
+            && [[ "$(file -b "$icon")" == "PNG image data, $size x $size,"* ]]; then
+            _icons+=("$icon")
+        else
+            _bad_icons+=("$name")
+        fi
+    done
+fi
+if [ ${#_bad_icons[@]} -gt 0 ]; then
+    echo "error: not a product_logo_<size>.png of that size in $_build_dir/icons (or a link):" >&2
+    printf '  %s\n' "${_bad_icons[@]}" >&2
+    exit 1
+fi
+
 echo "copying release files and creating $_tarball_name.tar.xz"
 
 rm -rf "$_tarball_dir"
@@ -82,6 +108,11 @@ done
 
 mkdir -p "$_tarball_dir/locales"
 cp "$_out_dir/locales/"*.pak "$_tarball_dir/locales/"
+
+# The 256 px one is the same file as the build's (apply_branding.py put it in the tree).
+for icon in "${_icons[@]}"; do
+    cp "$icon" "$_tarball_dir/"
+done
 
 cp "$_root_dir/package/zelium.desktop" "$_tarball_dir/"
 cp "$_root_dir/package/apparmor.cfg" "$_tarball_dir/"
@@ -119,17 +150,26 @@ _tar_pid=$!
 
 # create AppImage
 rm -rf "$_app_dir"
-mkdir -p "$_app_dir/opt/zelium/" "$_app_dir/usr/share/icons/hicolor/256x256/apps/"
+mkdir -p "$_app_dir/opt/zelium/"
 cp -a "$_tarball_dir"/. "$_app_dir/opt/zelium/"
 cp "$_root_dir/package/zelium.desktop" "$_app_dir/"
 
 cp "$_root_dir/package/zelium-wrapper-appimage.sh" "$_app_dir/AppRun"
 chmod 755 "$_app_dir/AppRun"
 
-# The icon is the product logo the build ships, Helium's until zelium has its own.
-for out in "$_app_dir/zelium.png" "$_app_dir/usr/share/icons/hicolor/256x256/apps/zelium.png"; do
-    cp "$_app_dir/opt/zelium/product_logo_256.png" "$out"
+# The icon in hicolor in every size the tarball has, for whatever integrates the AppImage into
+# the desktop, and the 256 px one as the AppImage's own (Icon=zelium; appimagetool makes it the
+# .DirIcon).
+for icon in "$_app_dir/opt/zelium"/product_logo_*.png; do
+    size="$(basename "$icon" .png)"
+    size="${size#product_logo_}"
+    case "$size" in
+        ''|*[!0-9]*) continue ;;
+    esac
+    mkdir -p "$_app_dir/usr/share/icons/hicolor/${size}x${size}/apps"
+    cp "$icon" "$_app_dir/usr/share/icons/hicolor/${size}x${size}/apps/zelium.png"
 done
+cp "$_app_dir/opt/zelium/product_logo_256.png" "$_app_dir/zelium.png"
 
 export APPIMAGETOOL_APP_NAME="Zelium"
 export VERSION="$_version"

@@ -55,8 +55,7 @@ built in Chromium's own native interface.
 mkdir -p %{zeliumdir} \
          %{buildroot}%{_bindir} \
          %{buildroot}%{_datadir}/applications \
-         %{buildroot}%{_datadir}/metainfo \
-         %{buildroot}%{_datadir}/icons/hicolor/256x256/apps
+         %{buildroot}%{_datadir}/metainfo
 
 cp -a . %{zeliumdir}
 
@@ -68,8 +67,18 @@ sed -Ei "s/(CHROME_VERSION_EXTRA=).*/\1rpm/" \
     %{zeliumdir}/zelium-wrapper
 %endif
 
-install -m 644 product_logo_256.png \
-    %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/zelium.png
+# The icon in every size the tarball has (product_logo_<size>.png, 16 to 256 px with 22 px; the
+# build's 256 px one alone from a zelium without its own logo), so a panel takes the one drawn for
+# its size.
+for icon in product_logo_*.png; do
+    size=$(basename "$icon" .png)
+    size=${size#product_logo_}
+    case "$size" in
+        ''|*[!0-9]*) continue ;;
+    esac
+    install -D -m 644 "$icon" \
+        %{buildroot}%{_datadir}/icons/hicolor/${size}x${size}/apps/zelium.png
+done
 
 install -m 644 %{zeliumdir}/zelium.desktop \
     %{buildroot}%{_datadir}/applications/
@@ -86,7 +95,7 @@ ln -sf %{zelium_base}/zelium-wrapper \
 %{_bindir}/zelium
 %{_datadir}/applications/zelium.desktop
 %{_datadir}/metainfo/io.github.zeliumhq.zelium.metainfo.xml
-%{_datadir}/icons/hicolor/256x256/apps/zelium.png
+%{_datadir}/icons/hicolor/*/apps/zelium.png
 
 %post
 # Refresh icon cache and update desktop database

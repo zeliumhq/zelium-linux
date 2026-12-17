@@ -16,7 +16,10 @@ follows closely.
 2. Helium's patches, then its `chromium/` overlay and resources, and Helium's version in
    `chrome/VERSION`
 3. zelium's `patches/series` (`--fuzz=0`, checked first by `check_patches.py`), then zelium's
-   `chromium/` overlay
+   `chromium/` overlay, then zelium's logo over Helium's (`scripts/apply_branding.py`, on every
+   run, since Helium's resources go in again each time). The app icon in every size zelium draws
+   goes to `build/icons` for the packages, 22 px included, so a panel shows the drawing made for
+   its size
 4. Domain substitution, then Helium's and zelium's translations through zelium's
    `scripts/apply_i18n.py` (Helium's `i18n_apply.py` for an older zelium without it)
 5. The PGO profile: Helium's for the architecture (`linux-x86_64`, `linux-arm64`), else Google's
