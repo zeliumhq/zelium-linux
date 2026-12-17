@@ -122,6 +122,9 @@ one gets `.g<commit>` appended and can't be released.
 | `build-single.yml` | Called by `build.yml`: one job that prepares, builds and packages, for self-hosted runners; never released |
 | `repackage.yml` | Packages the build tree a `build.yml` run left behind (its `build-cache-<arch>`) without compiling: [below](#packaging-a-finished-build-again) |
 | `verify.yml` | Prepares the tree without compiling (about 30 min), on pull requests and after `bump.yml` |
+| `warm-helium-cache.yml` | Fills the remote cache for a new Helium release before zelium is ported to it: [below](#cache-warm-up-for-a-new-helium) |
+| `warm-helium-shard.yml` | Called by `warm-helium-cache.yml`: one shard's compiles, and the job that attests and publishes its manifest |
+| `cache-check.yml` | Starts and stops the remote cache as a build part would, without compiling: whether a slot's manifest (and a warm-up's) verifies and loads |
 | `bump.yml` | Moves `zelium` to the newest commit of a branch, keeps `revision.txt` on an unreleased version, opens a PR (or pushes) |
 | `flake.yml` | Points the [Nix flake](#nix-and-nixos) at a release of `main` (`nix/sources.json`), once its tarballs' provenance checks out; called by `build.yml` and `repackage.yml` after a release |
 
@@ -270,6 +273,27 @@ from the disk as soon as the proxy has read it, before the compile starts.
 
 Each part's summary shows the slot, whether the manifest was verified, the hit rate and what was
 checked. `use-cache: false` in `build.yml` builds without any of it.
+
+### Cache warm-up for a new Helium
+
+`warm-helium-cache.yml` (input `helium-tag`, a published release of imputnet/helium-linux; runs
+on `main` only) prepares the tree as the official build would with the pinned zelium on that
+release, zelium's patches applied file by file at `--fuzz=0`, and compiles its ~47 000 C/C++
+compiles in up to 8 parallel GitHub-hosted shards. Each shard's manifest goes to its own slot,
+`linux-x86_64-official.helium-<version>-<commit>.shard-<n>` (`<commit>`: 12 hex digits of the
+helium-linux commit), attested by `warm-helium-shard.yml` on `main`
+(the same kind of GitHub-hosted job without build code as `cache_part_NN`). An official build of
+that Helium loads them along with its own slot's manifest, each only if this accepts it:
+
+```sh
+gh attestation verify ac.zst --repo zeliumhq/zelium-linux \
+    --signer-workflow zeliumhq/zelium-linux/.github/workflows/warm-helium-shard.yml@refs/heads/main \
+    --source-ref refs/heads/main --deny-self-hosted-runners
+```
+
+and the proxy only accepts a manifest that carries the slot it was fetched from, under the build's
+own. Only a build whose tree is of exactly that helium-linux commit looks at those slots. Expected hit rate for 0.23.0.1 → 0.23.3.1: 99.4–99.5 % (pristine Helium: 93.1 %). The
+details, the numbers behind them and how to port it to another platform: [docs/warm-up.md](docs/warm-up.md).
 
 Every package of a release carries build provenance (SLSA v1): the `attest` job of
 `build-parts.yml`, GitHub-hosted, signs the digests the package job reported without ever seeing

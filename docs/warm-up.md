@@ -1,0 +1,137 @@
+# Cache warm-up for a new Helium
+
+A new Helium release changes Chromium, Helium's patches or both, and the remote compile cache
+then holds next to nothing the official build can use: a cold official build takes about 12 hours
+in two or three chained parts, a warm one about 1 h 24 min in one part (run 49997723178: 46 731
+hits, 99.3 %). The warm-up fills the cache for the new Helium while zelium is still being ported
+to it, so that the official build of the ported zelium starts warm.
+
+```
+Cloudflare Worker (new imputnet/helium-linux release)
+  └─ dispatch warm-helium-cache.yml on main, helium-tag=A.B.C.D
+       check ─┬─ proxy ─────────────┐
+              └─ prep (≈40 min) ────┴─ shard 1..8 (compile ≤ 5 h 15 min, publish) ─ summary, cleanup
+meanwhile: an agent ports zelium to the release, then the official build.yml runs on the warm cache
+```
+
+Run it by hand with:
+
+```sh
+gh workflow run warm-helium-cache.yml -R zeliumhq/zelium-linux --ref main -f helium-tag=0.23.3.1
+```
+
+## What it compiles
+
+The compile commands have to come out byte for byte as in the official build, or their action
+digests differ and nothing hits: the same builder image, absolute paths (`/repo/build/src`),
+GN args (Helium's `flags.linux.gn`, `flags.zelium.gn`, `use_remoteexec=true`) and PGO profile
+(Helium's profile for the Chromium version, which `utils/pgo_profile.py` picks the same way for
+both). prep builds the tree like the official prepare step (`prepare_tree_warm` in
+`scripts/shared.sh`) from:
+
+- zelium at the commit this repository pins (what official builds of `main` write to the cache
+  anyway, so the warm-up compiles no code that a write build wouldn't), with
+- `zelium/helium-linux` replaced by the release's tag, at the commit the check job resolved it to
+  (`.github/scripts/warm-sources.sh`).
+
+zelium's patches don't all apply to a new Helium. `scripts/warm_patches.py` applies them file by
+file: every section of `patches/series` that touches a file, in order, with `--fuzz=0`; when any of
+them fails, the file stays Helium's. zelium's new files (its `chromium/` overlay) are copied where
+Helium has none. If `gn gen` fails with that, it tries again without zelium's changes to build
+files, then with Helium alone (`build/warm-variant`: `full`, `no-build-files` or `helium`). Then
+the branding, the domain substitution, the translations and the official `gn gen`.
+
+Why zelium and not pristine Helium, measured on the compile graph of `chrome` and `chromedriver`
+(47 147 compiles) for 0.23.0.1 → 0.23.3.1, counting a compile as changed when any of its inputs
+or generated inputs depends on a file zelium changes:
+
+| Variant | Compiles that differ from the ported build | Expected hits |
+|---|---:|---:|
+| Pristine Helium | 3 259 | 93.1 % |
+| zelium file by file at `--fuzz=0` (316 of 331 files, 15 kept as Helium's) | 259–293 | 99.4–99.5 % |
+
+Pristine Helium misses wherever zelium touches a widely included header (`url_constants.h`,
+`chrome_color_id.h`, `pref_names.h`, `browser_view.h`) or grit's resource IDs. File by file, only
+the compiles that include a file whose patch didn't apply, or that the port changes anyway, miss.
+
+## Shards
+
+`siso query graph` lists every step; `scripts/warm_targets.py` keeps the closure of `chrome` and
+`chromedriver`, takes the remote-cacheable compiles (siso's `clang_unix.star` rules: C, C++,
+Objective-C, with clang from `third_party/llvm-build`) and gives each to shard
+`sha256(output path) mod shards + 1`. The split doesn't depend on the order of the graph or on
+other targets, so it's stable across runs and disjoint, and with ~47 000 compiles each of 8
+shards gets 12.5 % ± 2 %. Each shard asks siso for its compiles' outputs only (`-k 0`, so a
+compile broken by a half-applied zelium doesn't stop the rest), in runs of at most 1 MB of
+arguments; codegen steps they need run in every shard, locally.
+
+Limits it keeps to: 8 shards + prep + proxy stay under the free plan's 20 concurrent jobs;
+`ubuntu-latest` has 4 cores and 16 GB (swap is added as in the official build); each shard is one
+runner, one proxy, one upstream connection pool, far below HAProxy's 128 connections per IP. A
+shard stops compiling 5 h 15 min into its job and still publishes what it compiled.
+
+## Manifests, signers and slots
+
+Each shard writes through `reapi-trust-proxy` in write mode to its own slot,
+`linux-x86_64-official.helium-<key>.shard-<n>`, where the key is the Helium version and the first
+12 hex digits of the helium-linux commit it compiled (`0.23.3.1-83f1451d2e01`; the check job's
+summary shows it). It starts from that slot's manifest, so a second run of the same release picks
+up where the first stopped. Its `publish` job (GitHub-hosted,
+no build code, `id-token` and `attestations: write`, main only) checks, attests and publishes the
+manifest exactly like `build-parts.yml`'s `cache_part` jobs, so the signer of warm-up manifests is
+`warm-helium-shard.yml`:
+
+```sh
+gh attestation verify ac.zst --repo zeliumhq/zelium-linux \
+    --signer-workflow zeliumhq/zelium-linux/.github/workflows/warm-helium-shard.yml@refs/heads/main \
+    --source-ref refs/heads/main --deny-self-hosted-runners
+```
+
+The official build's parts read `HELIUM_VERSION` and `HELIUM_LINUX_COMMIT` from
+`build/release.env` (as data), and `reapi-cache-start` (`WARM_KEY`) pulls the slots
+`<slot>.helium-<key>.shard-1` to `-8`, verifies each against that signer, and hands the ones that
+pass to the proxy with `-load-ac-slot SLOT=PATH`. The commit in the key means that only a warm-up
+of exactly the Helium the build compiles counts: if the release's tag moves after a warm-up, the
+build ignores what that warm-up compiled. The proxy loads such a manifest only if its slot is the build's slot
+or under it (`<slot>.…`) and the manifest carries exactly that slot, so neither signer can stand
+in for the other: a build's own slot accepts only `build-parts.yml`, a warm-up slot only
+`warm-helium-shard.yml`. Missing or unverified warm-up manifests just mean fewer hits; if the
+proxy refuses them, the build starts without them as before.
+
+Generations and eviction: a loaded manifest's entries keep their `last_gen`; the build's new
+generation is one past the highest loaded, and only entries it hits move up to it. Warm-up
+manifests start at generation 1, so at the proxy's cap (`-max-ac-entries`, 250 000) the warm-up
+entries nobody used go first, before any of the build's own. The build's manifest then carries the
+warm-up entries it used (and the others while there is room), attested by `build-parts.yml`, and
+the next build of that Helium no longer needs the warm-up's slots.
+
+## Reading a run
+
+The summary job shows, per shard: status (`completed` or `timeout`), compiles, cache hits and
+misses, cache writes, rejected writes, upstream errors, bytes uploaded and whether its manifest was
+attested and published. prep's summary shows the variant, the PGO profile's digest and which of
+zelium's files were kept as Helium's (also in the `warm-prep-report` artifact). The tree and the
+builder image are deleted once every shard succeeded. Until then (for a day), "Re-run failed jobs"
+runs a failed shard again; after that, run the workflow again, which starts from what the shards
+published.
+
+`cache-check.yml` starts and stops the cache as a build part would, without compiling: with
+`warm-key` it shows whether the warm-up's manifests verify and load, before the official build
+needs them.
+
+## Porting it to another platform
+
+Everything platform-specific is in four places; the rest carries over as it is:
+
+1. Sources: `warm-sources.sh` swaps the platform repository (here `helium-linux`) for the release's
+   tag and checks the commit; the version check after prep compares `release.env`'s
+   `HELIUM_VERSION` and the platform commit with the request.
+2. Tree: `prepare_tree_warm` is the platform's prepare step with `zelium_patches` replaced by
+   `warm_zelium` (the `warm_patches.py` call, which is platform-neutral) and branding and
+   translations allowed to fail. Keep the platform's PGO, GN args and absolute paths.
+3. Targets: `warm_targets.py` takes the platform's root targets and its remote compile rules and
+   compiler path (on Windows `clang-cl` and siso's `clang_win.star` rules, `.obj` outputs).
+4. Slots and signer: `<platform slot>.helium-<version>-<commit>.shard-<n>` (the platform
+   repository's commit), attested by the platform's
+   shard workflow; the official build verifies the warm-up's slots against that workflow, and the
+   proxy (zelium main) already supports `-load-ac-slot`.

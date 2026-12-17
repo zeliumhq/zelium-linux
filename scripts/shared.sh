@@ -408,6 +408,81 @@ prepare_tree() {
     write_release_info || return
 }
 
+# ---- The cache warm-up (.github/workflows/warm-helium-cache.yml, docs/warm-up.md) ----
+#
+# A tree of a Helium release that zelium doesn't pin yet, prepared as close to the one that
+# zelium's build of it will compile as can be done before anyone ports zelium to it: the same
+# steps as prepare_tree, with zelium's patches applied file by file (scripts/warm_patches.py)
+# instead of all or nothing. Every compile whose inputs come out the same as in that build is
+# then a cache hit for it. A step that only fails because zelium isn't ported yet (the branding,
+# the translations) warns and goes on; neither changes a compile. The report of what went in is
+# build/warm-report.json, and the PGO profile's digest build/warm-pgo.txt.
+
+# gn gen of the tree as it is, with the args write_gn_args wrote.
+__warm_gn_ok() {
+    (cd "${_src_dir}" && ./buildtools/linux64/gn gen out/Default --fail-on-unused-args) \
+        > "${_build_dir}/warm-gn.log" 2>&1 && return 0
+    tail -n 30 "${_build_dir}/warm-gn.log"
+    return 1
+}
+
+# zelium into the tree: all the files whose patches apply, then, when gn gen fails with them,
+# all but the build files, then nothing. Before the domain substitution, which zelium's patches
+# don't know about; warm_patches.py keeps Helium's copies until then, so revert puts them back.
+warm_zelium() {
+    local state="${_build_dir}/warm-state" report="${_build_dir}/warm-report.json"
+    local tool="${_root_dir}/scripts/warm_patches.py"
+
+    if [ -f "${_src_dir}/.zelium-warm.stamp" ]; then
+        return 0
+    fi
+    rm -rf "$state"
+
+    python3 "$tool" apply "${_src_dir}" "${_zelium_dir}" "$state" "$report" || return
+    if __warm_gn_ok; then
+        echo "full" > "${_build_dir}/warm-variant"
+    else
+        __annotate warning "warm-up: gn gen fails with zelium's patches that apply; trying" \
+            "again without zelium's changes to build files"
+        python3 "$tool" revert "${_src_dir}" "$state" || return
+        python3 "$tool" apply "${_src_dir}" "${_zelium_dir}" "$state" "$report" --no-build-files \
+            || return
+        if __warm_gn_ok; then
+            echo "no-build-files" > "${_build_dir}/warm-variant"
+        else
+            __annotate warning "warm-up: gn gen fails even so; warming Helium without zelium"
+            python3 "$tool" revert "${_src_dir}" "$state" || return
+            rm -f "$report"
+            __warm_gn_ok || return
+            echo "helium" > "${_build_dir}/warm-variant"
+        fi
+    fi
+    rm -rf "$state"
+    touch "${_src_dir}/.zelium-warm.stamp"
+}
+
+# prepare_tree for the warm-up, always with PGO: Helium's profile for this Chromium, as the release
+# build will fetch it.
+prepare_tree_warm() {
+    check_sources || return
+    fetch_sources || return
+    helium_patches || return
+    helium_resources || return
+    helium_version || return
+    fetch_pgo_profile true || return
+    sha256sum "${_src_dir}/${_pgo_data_path}" | cut -d' ' -f1 > "${_build_dir}/warm-pgo.txt" \
+        || return
+    echo "${_pgo_data_path}" >> "${_build_dir}/warm-pgo.txt"
+    write_gn_args || return
+    warm_zelium || return
+    zelium_branding || __annotate warning "warm-up: zelium's branding did not apply"
+    apply_domsub || return
+    apply_translations || __annotate warning "warm-up: the translations did not apply"
+    write_gn_args || return
+    gn_gen || return
+    write_release_info || return
+}
+
 # siso's flags for the remote compile cache, in the array _siso_flags. Only a tree generated with
 # use_remoteexec=true (_use_remoteexec=true, see write_gn_args) gets any:
 #   _reapi=read|write, _reapi_address=IP:PORT, IP the private address of the Docker bridge's

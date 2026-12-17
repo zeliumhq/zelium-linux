@@ -13,9 +13,13 @@ inputs:
     description: "'true' when the build succeeded or a part stopped cleanly at its deadline"
     required: true
   part:
-    description: "This part's number, 01 to 10, in the artifact's name"
+    description: "This part's number, 01 to 10, in the artifact's name (a warm-up shard: shard-N)"
     required: false
     default: "01"
+  stats-out:
+    description: "A file to write the proxy's counters to, as JSON; empty: none"
+    required: false
+    default: ""
 
 outputs:
   manifest:
@@ -33,6 +37,7 @@ runs:
       shell: bash
       env:
         BUILD_OK: ${{ inputs.build-ok }}
+        STATS_OUT: ${{ inputs.stats-out }}
       run: bash ./.github/scripts/reapi-cache.sh stop
 
     # A failed upload costs the next build its new hits, not this chain its part.

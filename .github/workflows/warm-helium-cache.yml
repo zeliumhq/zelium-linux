@@ -1,0 +1,423 @@
+name: Warm up the cache for a Helium release
+
+# Fills the remote compile cache for a new Helium before zelium is ported to it, so that the
+# official build that follows starts warm (docs/warm-up.md). A Cloudflare Worker dispatches it when
+# imputnet/helium-linux publishes a release; it can be run by hand as well.
+#
+# prep prepares the tree as the official build does, with the zelium commit this repository pins
+# and helium-linux at the release: Helium's patches, then zelium's patches file by file at
+# --fuzz=0 (a file whose patches don't all apply stays Helium's), the branding, the translations,
+# Helium's PGO profile and the official GN args. Every compile whose inputs come out the same as
+# in the official build of the ported zelium is a cache hit for it. The shards (warm-helium-
+# shard.yml) then each compile a fixed, disjoint share of those compiles, in parallel on
+# GitHub-hosted runners, and publish attested manifests of what they compiled. The official build
+# (build-parts.yml) loads those manifests along with its own when its tree is of the same Helium.
+#
+# Who may do what: check, proxy and prep have contents: read only; a shard's compile job adds
+# attestations: read, and its publish job (GitHub-hosted, no build code, main only) id-token and
+# attestations: write; cleanup actions: write.
+
+on:
+  workflow_dispatch:
+    inputs:
+      helium-tag:
+        description: "The tag of an imputnet/helium-linux release, e.g. 0.23.3.1"
+        required: true
+        type: string
+      shards:
+        description: "How many parallel jobs to split the compiles into, 1 to 8"
+        required: false
+        type: number
+        default: 8
+
+# Every job asks for its own.
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+# One warm-up of a Helium at a time; a second one waits and then starts from what the first
+# published (each shard loads its slot's manifest).
+concurrency:
+  group: warm-helium-cache-${{ inputs.helium-tag }}
+  cancel-in-progress: false
+
+env:
+  ARCH: x86_64
+
+jobs:
+  check:
+    name: Check the request
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      commit: ${{ steps.check.outputs.commit }}
+      matrix: ${{ steps.check.outputs.matrix }}
+      shards: ${{ steps.check.outputs.shards }}
+    steps:
+      - name: Check the tag and the shards
+        id: check
+        env:
+          TAG: ${{ inputs.helium-tag }}
+          SHARDS: ${{ inputs.shards }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::the cache warm-up runs on main only, not on ${GITHUB_REF}"
+            exit 1
+          fi
+          if ! [[ "$TAG" =~ ^[0-9]{1,4}(\.[0-9]{1,4}){3}$ ]]; then
+            echo "::error::'${TAG}' is not a Helium release tag (A.B.C.D)"
+            exit 1
+          fi
+          # linux-x86_64-official.helium-<tag>-<12 hex>.shard-N has to fit the proxy's 64 characters.
+          if [ "${#TAG}" -gt 14 ]; then
+            echo "::error::'${TAG}' is longer than the 14 characters a warm-up slot has room for"
+            exit 1
+          fi
+          if ! [[ "$SHARDS" =~ ^[1-8]$ ]]; then
+            echo "::error::shards must be a whole number from 1 to 8, not '${SHARDS}'"
+            exit 1
+          fi
+
+          # A published release (a draft is invisible here anyway) with exactly this tag.
+          if ! release="$(gh api "repos/imputnet/helium-linux/releases/tags/${TAG}" \
+              --jq '[.tag_name, .draft, .prerelease, .published_at] | @tsv')"; then
+            echo "::error::imputnet/helium-linux has no published release ${TAG}"
+            exit 1
+          fi
+          IFS=$'\t' read -r name draft prerelease published <<< "$release"
+          if [ "$name" != "$TAG" ] || [ "$draft" != false ]; then
+            echo "::error::imputnet/helium-linux's release ${TAG} is not published"
+            exit 1
+          fi
+
+          # The commit the tag is at now; prep checks out exactly that.
+          ref="$(gh api "repos/imputnet/helium-linux/git/ref/tags/${TAG}" \
+              --jq '[.object.type, .object.sha] | @tsv')"
+          IFS=$'\t' read -r type sha <<< "$ref"
+          if [ "$type" = tag ]; then
+            ref="$(gh api "repos/imputnet/helium-linux/git/tags/${sha}" \
+                --jq '[.object.type, .object.sha] | @tsv')"
+            IFS=$'\t' read -r type sha <<< "$ref"
+          fi
+          if [ "$type" != commit ] || ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::the tag ${TAG} doesn't point at a commit"
+            exit 1
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "commit=${sha}"
+            echo "shards=${SHARDS}"
+            echo "matrix=$(seq -s, 1 "$SHARDS" | sed 's/.*/[&]/')"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Cache warm-up for Helium ${TAG}"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Release | imputnet/helium-linux ${TAG}, published ${published} (pre-release: ${prerelease}) |"
+            echo "| Commit | \`${sha}\` |"
+            echo "| Shards | ${SHARDS} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  proxy:
+    name: Build the cache proxy
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.proxy.outputs.sha256 }}
+      commit: ${{ steps.proxy.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/actions/reapi-proxy-build/
+            /.github/actions/upload-artifact/
+            /.github/scripts/reapi-cache.sh
+            /scripts/retry.sh
+          sparse-checkout-cone-mode: false
+
+      - uses: ./.github/actions/reapi-proxy-build
+        id: proxy
+        with:
+          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
+
+      - name: Require the proxy
+        if: steps.proxy.outputs.sha256 == ''
+        run: |
+          echo "::error::reapi-trust-proxy could not be built or uploaded; the shards need it"
+          exit 1
+
+  prep:
+    name: Prepare the tree
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      key: ${{ steps.version.outputs.key }}
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out zelium (pinned) and Helium ${{ needs.check.outputs.tag }}
+        env:
+          ZELIUM_REPO_TOKEN: ${{ secrets.ZELIUM_REPO_TOKEN }}
+          TAG: ${{ needs.check.outputs.tag }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+        run: bash ./.github/scripts/warm-sources.sh "$TAG" "$COMMIT"
+
+      - name: Build the builder image
+        uses: ./.github/actions/builder-image
+        with:
+          outputs: type=docker,dest=/tmp/zelium-builder.tar
+
+      - name: Upload Docker image
+        uses: ./.github/actions/upload-artifact
+        with:
+          name: docker-image-${{ env.ARCH }}
+          path: /tmp/zelium-builder.tar
+          retention-days: 1
+
+      - name: Load Docker image
+        run: docker load -i /tmp/zelium-builder.tar && rm -f /tmp/zelium-builder.tar
+
+      - name: Free up runner space
+        run: bash ./.github/scripts/cleanup.sh
+
+      - name: Prepare the tree
+        env:
+          _ci_step: prepare-warm
+          _with_pgo: true
+          _use_existing_image: true
+          _runner_environment: ${{ runner.environment }}
+          _use_remoteexec: true
+        run: bash ./scripts/docker-build.sh
+
+      # build/ comes out of the build container: read as data, and it has to be the release asked
+      # for, so that the shards' slots carry the right version.
+      - name: Check the tree's Helium
+        id: version
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+        run: |
+          . ./scripts/release-env.sh
+          read_release_env build/release.env
+          if [ "$HELIUM_VERSION" != "$TAG" ] || [ "$HELIUM_LINUX_COMMIT" != "$COMMIT" ]; then
+            echo "::error::the tree is of Helium ${HELIUM_VERSION} (${HELIUM_LINUX_COMMIT}), not ${TAG} (${COMMIT})"
+            exit 1
+          fi
+          {
+            echo "version=${HELIUM_VERSION}"
+            echo "key=${HELIUM_VERSION}-${HELIUM_LINUX_COMMIT:0:12}"
+          } >> "$GITHUB_OUTPUT"
+          echo "| Warm-up key | \`${HELIUM_VERSION}-${HELIUM_LINUX_COMMIT:0:12}\` (slots \`linux-x86_64-official.helium-${HELIUM_VERSION}-${HELIUM_LINUX_COMMIT:0:12}.shard-N\`) |" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report what went into the tree
+        if: always()
+        run: |
+          mkdir -p "${RUNNER_TEMP}/warm-prep"
+          for f in warm-variant warm-report.json warm-pgo.txt release.env warm-gn.log; do
+            if [ -f "build/${f}" ] && [ ! -L "build/${f}" ]; then
+              cp "build/${f}" "${RUNNER_TEMP}/warm-prep/"
+            fi
+          done
+          python3 - "${RUNNER_TEMP}/warm-prep" >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          import json, os, sys
+          d = sys.argv[1]
+          def read(name):
+              try:
+                  with open(os.path.join(d, name)) as f:
+                      return f.read()
+              except OSError:
+                  return ""
+          variant = read("warm-variant").strip() or "unknown"
+          print("### What the warm-up compiles\n")
+          print("| | |\n|---|---|")
+          print(f"| Variant | `{variant}` (full: zelium file by file; no-build-files: without its BUILD.gn changes; helium: Helium alone) |")
+          pgo = read("warm-pgo.txt").split()
+          if pgo:
+              print(f"| PGO profile | `{pgo[-1]}`, sha256 `{pgo[0]}` |")
+          try:
+              r = json.loads(read("warm-report.json") or "{}")
+          except ValueError:
+              r = {}
+          if r:
+              print(f"| zelium's patched files | {r.get('files_applied', 0)} applied, {r.get('files_skipped', 0)} kept as Helium's |")
+              print(f"| zelium's new files | {r.get('new_files', 0)} added, {len(r.get('new_files_clashing', []))} not added (Helium has a file of that name) |")
+              skipped = r.get("skipped", [])
+              if skipped:
+                  print("\n<details><summary>Files kept as Helium's</summary>\n")
+                  for s in skipped:
+                      print(f"- `{s.get('file', '?')}`: {s.get('why', '')}")
+                  print("\n</details>")
+          print()
+          EOF
+
+      - name: Upload the report
+        if: always()
+        continue-on-error: true
+        uses: ./.github/actions/upload-artifact
+        with:
+          name: warm-prep-report
+          path: ${{ runner.temp }}/warm-prep/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Export the tree
+        run: bash ./.github/scripts/export-cache.sh
+
+      - name: Upload the tree
+        uses: ./.github/actions/upload-artifact
+        with:
+          name: build-cache-${{ env.ARCH }}
+          path: .github/cache/build-cache-${{ env.ARCH }}.tar.zst
+          retention-days: 1
+          compression-level: 0
+
+  shard:
+    name: Shard ${{ matrix.shard }}
+    needs: [check, proxy, prep]
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.check.outputs.matrix) }}
+    uses: ./.github/workflows/warm-helium-shard.yml
+    # The most any of its jobs gets: only its publish job (GitHub-hosted, no build code) signs.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    with:
+      shard: ${{ matrix.shard }}
+      shards: ${{ fromJSON(needs.check.outputs.shards) }}
+      warm-key: ${{ needs.prep.outputs.key }}
+      proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
+      proxy-commit: ${{ needs.proxy.outputs.commit }}
+    secrets:
+      ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+      ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+      ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+      ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+
+  summary:
+    name: Summary
+    needs: [check, prep, shard]
+    if: ${{ !cancelled() && needs.prep.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/actions/download-artifact/
+          sparse-checkout-cone-mode: false
+
+      - name: Download the shards' numbers
+        continue-on-error: true
+        uses: ./.github/actions/download-artifact
+        with:
+          pattern: warm-stats-shard-*
+          path: ${{ runner.temp }}/warm-stats
+          merge-multiple: "true"
+
+      - name: Sum up
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ needs.prep.outputs.key }}
+        run: |
+          gh api --paginate \
+              "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs" \
+              --jq '.jobs[] | [.name, .conclusion // .status] | @tsv' > "${RUNNER_TEMP}/jobs.tsv" || true
+          python3 - "${RUNNER_TEMP}/warm-stats" "${RUNNER_TEMP}/jobs.tsv" <<'EOF' | tee -a "$GITHUB_STEP_SUMMARY"
+          import glob, json, os, re, sys
+          stats_dir, jobs_file = sys.argv[1], sys.argv[2]
+          def count(v):
+              return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+          published = {}
+          try:
+              for line in open(jobs_file):
+                  name, _, conclusion = line.rstrip("\n").partition("\t")
+                  m = re.match(r"Shard (\d+) / Publish the cache manifest$", name)
+                  if m and re.fullmatch(r"[a-z_]+", conclusion):
+                      published[int(m.group(1))] = conclusion
+          except OSError:
+              pass
+          rows = []
+          for path in sorted(glob.glob(os.path.join(stats_dir, "shard-*.json"))):
+              try:
+                  r = json.load(open(path))
+                  if isinstance(r, dict) and isinstance(r.get("shard"), int):
+                      rows.append(r)
+              except (OSError, ValueError):
+                  pass
+          rows.sort(key=lambda r: r["shard"])
+          keys = ("ac_hits", "ac_misses", "ac_writes", "ac_writes_rejected", "upstream_errors", "cas_uploaded_bytes")
+          print(f"### Warm-up of Helium {os.environ.get('KEY', '?')}: shards\n")
+          print("| Shard | Status | Compiles | Hits | Misses | Cache writes | Rejected writes | Upstream errors | Uploaded | Manifest |")
+          print("|---:|---|---:|---:|---:|---:|---:|---:|---:|---|")
+          total = dict.fromkeys(keys + ("compiles",), 0)
+          for r in rows:
+              c = r.get("compile") if isinstance(r.get("compile"), dict) else {}
+              p = r.get("proxy") if isinstance(r.get("proxy"), dict) else {}
+              n = r["shard"]
+              status = c.get("status") if c.get("status") in ("completed", "timeout") else "failed"
+              v = {k: count(p.get(k)) for k in keys}
+              v["compiles"] = count(c.get("compiles"))
+              for k in total:
+                  total[k] += v[k]
+              attested = published.get(n, "not run")
+              print(f"| {n} | {status} | {v['compiles']} | {v['ac_hits']} | {v['ac_misses']} | {v['ac_writes']} "
+                    f"| {v['ac_writes_rejected']} | {v['upstream_errors']} | {v['cas_uploaded_bytes'] / 2**30:.1f} GiB "
+                    f"| {'attested, published' if attested == 'success' else attested} |")
+          if rows:
+              print(f"| all | | {total['compiles']} | {total['ac_hits']} | {total['ac_misses']} | {total['ac_writes']} "
+                    f"| {total['ac_writes_rejected']} | {total['upstream_errors']} | {total['cas_uploaded_bytes'] / 2**30:.1f} GiB | |")
+          else:
+              print("\nNo shard reported its numbers.")
+          print()
+          EOF
+
+  # Once every shard succeeded; until then "Re-run failed jobs" can run a shard again (the tree
+  # and the image are kept for a day).
+  cleanup:
+    name: Delete the tree
+    needs: [prep, shard]
+    if: ${{ !cancelled() && needs.prep.result == 'success' && needs.shard.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/scripts/delete-artifacts.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Delete the tree and builder image artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash ./.github/scripts/delete-artifacts.sh "build-cache-${ARCH}" "docker-image-${ARCH}"

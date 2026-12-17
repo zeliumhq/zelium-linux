@@ -2,8 +2,10 @@ name: Start the remote compile cache
 description: >-
   Starts reapi-trust-proxy (the binary the proxy job built, checked against its SHA-256) on the
   gateway of Docker's bridge for siso in the build container, with the slot's action-cache
-  manifest loaded only when gh attestation verify shows that build-parts.yml on this repository's
-  main branch attested it on a GitHub-hosted runner. The cache server is untrusted storage: every
+  manifest loaded only when gh attestation verify shows that build-parts.yml (or signer-workflow)
+  on this repository's main branch attested it on a GitHub-hosted runner, and with warm-key the
+  cache warm-up's manifests for that Helium commit (docs/warm-up.md), each only when
+  warm-helium-shard.yml on main attested it. The cache server is untrusted storage: every
   blob the proxy hands siso is SHA-256 checked first. The client key is deleted from the disk as
   soon as the proxy serves. Without the secrets or the binary, or when something here fails, the
   build goes on without the cache (mode 'off'). Stop it with reapi-cache-stop; see
@@ -22,6 +24,19 @@ inputs:
   proxy-sha256:
     description: "The proxy job's sha256 output: the binary runs only if it has this digest"
     required: true
+  signer-workflow:
+    description: >-
+      The workflow whose attestations on main this slot's manifest must carry: build-parts.yml, or
+      warm-helium-shard.yml for a warm-up shard's own slot
+    required: false
+    default: "build-parts.yml"
+  warm-key:
+    description: >-
+      <Helium version>-<first 12 hex digits of its helium-linux commit> of the tree, e.g.
+      0.23.3.1-83f1451d2e01: also loads the manifests that a cache warm-up of exactly that Helium
+      left in the slots <slot>.helium-<key>.shard-<n>. Empty: none
+    required: false
+    default: ""
   proxy-commit:
     description: "The proxy job's commit output, for the summary"
     required: false
@@ -86,6 +101,8 @@ runs:
         PROXY_BIN: ${{ runner.temp }}/zelium-reapi-download/reapi-trust-proxy
         PROXY_SHA256: ${{ inputs.proxy-sha256 }}
         PROXY_COMMIT: ${{ inputs.proxy-commit }}
+        SIGNER_WORKFLOW: ${{ inputs.signer-workflow }}
+        WARM_KEY: ${{ inputs.warm-key }}
         ZELIUM_CACHE_ENDPOINT: ${{ inputs.endpoint }}
         ZELIUM_CACHE_CA_CERT: ${{ inputs.ca-cert }}
         ZELIUM_CACHE_CLIENT_CERT: ${{ inputs.client-cert }}

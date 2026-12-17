@@ -1,0 +1,268 @@
+name: Warm up the cache (one shard)
+
+# One shard of the cache warm-up (warm-helium-cache.yml, docs/warm-up.md): compiles its share of
+# the compiles of chrome and chromedriver in the tree that the warm-up's prep job prepared, with
+# the remote compile cache in write mode, and publishes the action-cache manifest of what it
+# compiled in a slot of its own, linux-x86_64-official.helium-<version>-<commit>.shard-<n>
+# (<commit>: the first 12 hex digits of the helium-linux commit), which only a build of exactly that
+# Helium looks at.
+#
+# Who may do what, as in build-parts.yml:
+# - compile runs the build's code (zelium as this repository pins it, Helium at a release) in the
+#   builder container: contents: read, and attestations: read to check its slot's manifest. It
+#   can't sign anything.
+# - publish (GitHub-hosted, no build code, main only) checks, attests and publishes the manifest
+#   that compile saved. This workflow is the signer the official builds check the warm-up's
+#   manifests against: warm-helium-shard.yml on refs/heads/main, on a GitHub-hosted runner.
+
+defaults:
+  run:
+    shell: bash
+
+on:
+  workflow_call:
+    inputs:
+      shard:
+        description: "This shard's number, 1 to shards"
+        required: true
+        type: number
+      shards:
+        description: "How many shards the compiles are split into, at most 8"
+        required: true
+        type: number
+      warm-key:
+        description: "<Helium version>-<12 hex digits of its helium-linux commit> of the tree"
+        required: true
+        type: string
+      proxy-sha256:
+        description: "The proxy job's sha256 output"
+        required: true
+        type: string
+      proxy-commit:
+        description: "The proxy job's commit output"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      ZELIUM_CACHE_ENDPOINT:
+        required: true
+      ZELIUM_CACHE_CA_CERT:
+        required: true
+      ZELIUM_CACHE_CLIENT_CERT:
+        required: true
+      ZELIUM_CACHE_CLIENT_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  ARCH: x86_64
+  WARM_SLOT: linux-x86_64-official.helium-${{ inputs.warm-key }}.shard-${{ inputs.shard }}
+
+jobs:
+  compile:
+    name: Compile
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      attestations: read
+    outputs:
+      manifest: ${{ steps.cache-stop.outputs.manifest }}
+      manifest-sha256: ${{ steps.cache-stop.outputs.manifest-sha256 }}
+      status: ${{ steps.build.outputs.status }}
+    steps:
+      - name: Note when the job started
+        run: echo "ZELIUM_JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Check the inputs
+        env:
+          SHARD: ${{ inputs.shard }}
+          SHARDS: ${{ inputs.shards }}
+          KEY: ${{ inputs.warm-key }}
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::the cache warm-up runs on main only"
+            exit 1
+          fi
+          if ! [[ "$KEY" =~ ^[0-9]{1,4}(\.[0-9]{1,4}){3}-[0-9a-f]{12}$ ]]; then
+            echo "::error::'${KEY}' is not <Helium version>-<12 hex digits>"
+            exit 1
+          fi
+          if ! [[ "$SHARDS" =~ ^[1-8]$ && "$SHARD" =~ ^[1-8]$ ]] || [ "$SHARD" -gt "$SHARDS" ]; then
+            echo "::error::shard ${SHARD} of ${SHARDS}: need 1 <= shard <= shards <= 8"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download Docker image
+        uses: ./.github/actions/download-artifact
+        with:
+          name: docker-image-${{ env.ARCH }}
+          path: /tmp
+
+      - name: Load Docker image
+        run: docker load -i /tmp/zelium-builder.tar && rm -f /tmp/zelium-builder.tar
+
+      - name: Free up runner space
+        run: bash ./.github/scripts/cleanup.sh
+
+      - name: Download the prepared tree
+        uses: ./.github/actions/download-artifact
+        with:
+          name: build-cache-${{ env.ARCH }}
+          path: .github/cache/
+
+      - name: Import the prepared tree
+        run: bash ./.github/scripts/import-cache.sh
+
+      - name: Add swap
+        run: bash ./.github/scripts/setup-swap.sh
+
+      # Its own slot's manifest, which an earlier run of this shard for the same Helium published,
+      # is loaded when warm-helium-shard.yml on main attested it: a re-run picks up where it was.
+      - name: Start the remote cache
+        id: cache
+        uses: ./.github/actions/reapi-cache-start
+        with:
+          mode: write
+          slot: ${{ env.WARM_SLOT }}
+          signer-workflow: warm-helium-shard.yml
+          proxy-sha256: ${{ inputs.proxy-sha256 }}
+          proxy-commit: ${{ inputs.proxy-commit }}
+          endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+
+      # Compiling without the cache warms nothing.
+      - name: Require the cache
+        if: steps.cache.outputs.mode != 'write'
+        env:
+          MODE: ${{ steps.cache.outputs.mode }}
+        run: |
+          echo "::error::the remote cache did not start in write mode ('${MODE}'); nothing to warm"
+          exit 1
+
+      # As in the official build's parts: siso stops 5 h 15 min into the job at the latest, which
+      # leaves 45 minutes of the 6 hours to stop the proxy and hand its manifest to publish. A
+      # shard that runs out of time succeeds with status=timeout and publishes what it compiled.
+      - name: Compile this shard
+        id: build
+        env:
+          _ci_step: build-warm
+          _warm_shard: ${{ inputs.shard }}
+          _warm_shards: ${{ inputs.shards }}
+          _use_existing_image: true
+          _runner_environment: ${{ runner.environment }}
+          _use_remoteexec: true
+          _reapi: ${{ steps.cache.outputs.mode }}
+          _reapi_address: ${{ steps.cache.outputs.address }}
+        run: |
+          deadline=$((${ZELIUM_JOB_STARTED_AT:-$(date +%s)} + 315 * 60))
+          _task_timeout=$((deadline - $(date +%s)))
+          if [ "$_task_timeout" -gt 18000 ]; then
+            _task_timeout=18000
+          elif [ "$_task_timeout" -lt 60 ]; then
+            _task_timeout=60
+          fi
+          echo "compiling for at most ${_task_timeout} s"
+          export _task_timeout
+          bash ./scripts/docker-build.sh
+
+      - name: Stop the remote cache
+        id: cache-stop
+        if: ${{ always() && steps.cache.outputs.mode == 'write' }}
+        uses: ./.github/actions/reapi-cache-stop
+        with:
+          build-ok: ${{ steps.build.outcome == 'success' }}
+          part: shard-${{ inputs.shard }}
+          stats-out: ${{ runner.temp }}/warm-proxy-stats.json
+
+      # build/ is the container's: read its files without following links, and keep only numbers
+      # and known words from them.
+      - name: Collect the shard's numbers
+        if: always()
+        env:
+          SHARD: ${{ inputs.shard }}
+          PUBLISH: ${{ steps.cache-stop.outputs.manifest }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/warm-stats"
+          python3 - "${RUNNER_TEMP}/warm-stats/shard-${SHARD}.json" <<'EOF'
+          import json, os, sys
+          def load(path):
+              try:
+                  fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                  with os.fdopen(fd) as f:
+                      data = json.loads(f.read(1 << 20))
+                  return data if isinstance(data, dict) else {}
+              except (OSError, ValueError):
+                  return {}
+          def count(v):
+              return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+          compile_ = load("build/warm-shard.json")
+          targets = load("build/warm-targets.json").get("shard_compiles")
+          proxy = load(os.path.join(os.environ["RUNNER_TEMP"], "warm-proxy-stats.json"))
+          out = {
+              "shard": int(os.environ["SHARD"]),
+              "compile": {
+                  "status": compile_.get("status") if compile_.get("status") in ("completed", "timeout") else "failed",
+                  **{k: count(compile_.get(k)) for k in ("compiles", "siso_runs", "failed_runs", "seconds")},
+              },
+              "targets": [count(x) for x in targets] if isinstance(targets, list) else None,
+              "proxy": {k: v for k, v in proxy.items() if isinstance(k, str) and k.isidentifier() and count(v) is not None},
+              "manifest_handed_on": os.environ.get("PUBLISH") == "true",
+          }
+          with open(sys.argv[1], "w") as f:
+              json.dump(out, f, indent=1, sort_keys=True)
+          print(json.dumps(out, indent=1, sort_keys=True))
+          EOF
+
+      - name: Upload the shard's numbers
+        if: always()
+        continue-on-error: true
+        uses: ./.github/actions/upload-artifact
+        with:
+          name: warm-stats-shard-${{ inputs.shard }}
+          path: ${{ runner.temp }}/warm-stats/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The only job here that signs anything: GitHub-hosted, no build code, main only.
+  publish:
+    name: Publish the cache manifest
+    needs: compile
+    if: >-
+      ${{ !cancelled() && needs.compile.outputs.manifest == 'true'
+      && inputs.proxy-sha256 != '' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /.github/actions/reapi-cache-publish/
+            /.github/actions/download-artifact/
+            /.github/scripts/reapi-cache.sh
+            /scripts/retry.sh
+          sparse-checkout-cone-mode: false
+      - uses: ./.github/actions/reapi-cache-publish
+        with:
+          mode: write
+          part: shard-${{ inputs.shard }}
+          slot: ${{ env.WARM_SLOT }}
+          proxy-sha256: ${{ inputs.proxy-sha256 }}
+          manifest-sha256: ${{ needs.compile.outputs.manifest-sha256 }}
+          endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}

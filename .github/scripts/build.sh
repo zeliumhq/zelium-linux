@@ -6,6 +6,9 @@
 #                     stops so the next job can continue; writes status=running|completed to
 #                     GITHUB_OUTPUT
 #   _ci_step=all      prepares and compiles in one go, without a time limit
+#   _ci_step=prepare-warm, build-warm
+#                     the cache warm-up (docs/warm-up.md): prepare_tree_warm, and compile_warm of
+#                     shard _warm_shard of _warm_shards; writes status=completed|timeout
 #
 # _with_pgo=false builds without PGO (with it, a missing profile fails the prepare step);
 # _gha_final=true makes running out of time an error. _use_remoteexec=true prepares the tree for
@@ -83,9 +86,105 @@ compile() {
     return "$rc"
 }
 
+# One siso run of the warm-up over the targets in the array _warm_chunk (see compile_warm);
+# returns 1 when the deadline passed.
+__warm_chunk() {
+    local left=$((_warm_deadline - SECONDS)) rc started=$SECONDS
+
+    if [ ${#_warm_chunk[@]} -eq 0 ]; then
+        return 0
+    fi
+    if [ "$left" -lt 60 ]; then
+        _warm_status=timeout
+        return 1
+    fi
+    _warm_runs=$((_warm_runs + 1))
+    echo "siso run ${_warm_runs}: ${#_warm_chunk[@]} compiles, at most ${left} s"
+    set +x
+    rc=0
+    timeout -k 5m -s INT "${left}s" \
+        python3 third_party/depot_tools/autoninja.py -C out/Default "${_siso_flags[@]}" -k 0 \
+        "${_warm_chunk[@]}" || rc=$?
+    set -x
+    _warm_chunk=()
+    _warm_chunk_bytes=0
+    # 124: timeout stopped siso; 137: it had to kill it 5 minutes later, or (before the deadline)
+    # the OOM killer did, which is a failed run like any other.
+    if [ "$rc" -eq 124 ] || { [ "$rc" -eq 137 ] && [ $((SECONDS - started)) -ge "$left" ]; }; then
+        _warm_status=timeout
+        return 1
+    fi
+    if [ "$rc" -ne 0 ]; then
+        _warm_failed_runs=$((_warm_failed_runs + 1))
+    fi
+}
+
+# A shard of the cache warm-up (.github/workflows/warm-helium-shard.yml): _warm_shard of
+# _warm_shards of the compiles of chrome and chromedriver (scripts/warm_targets.py), for at most
+# timeout_s seconds. A compile that fails doesn't stop the others (-k 0): a zelium patch that
+# went in without one it needs breaks some compiles, and every other one is still worth its cache
+# entry. The names go to siso in runs of at most 1 MB of arguments. Writes build/warm-shard.json.
+compile_warm() {
+    local timeout_s="$1" shard="${_warm_shard:-}" shards="${_warm_shards:-}" target total
+
+    _warm_deadline=$((SECONDS + timeout_s))
+    if ! [[ "$shard" =~ ^[1-9][0-9]?$ && "$shards" =~ ^[1-9][0-9]?$ ]] || [ "$shard" -gt "$shards" ]; then
+        echo "_warm_shard and _warm_shards must be 1 <= shard <= shards < 100" >&2
+        return 1
+    fi
+    # Compiling without the cache warms nothing (docker-build.sh drops _reapi when this container
+    # can't reach the proxy).
+    if [ "${_reapi:-}" != write ]; then
+        echo "the warm-up needs the remote cache in write mode, not '${_reapi:-off}'" >&2
+        return 1
+    fi
+
+    cd "$_src_dir"
+    export SISO_PATH="${_src_dir}/third_party/siso/cipd/siso"
+    siso_cache_flags
+
+    # In out/Default, where the graph's paths start.
+    "$SISO_PATH" query graph -C out/Default \
+        | (cd out/Default && python3 "${_root_dir}/scripts/warm_targets.py" "$shard" "$shards" \
+            "${_build_dir}/warm-targets.txt" "${_build_dir}/warm-targets.json")
+    total="$(wc -l < "${_build_dir}/warm-targets.txt")"
+
+    _warm_status=completed
+    _warm_runs=0
+    _warm_failed_runs=0
+    _warm_chunk=()
+    _warm_chunk_bytes=0
+    set +x
+    while IFS= read -r target; do
+        _warm_chunk+=("$target")
+        _warm_chunk_bytes=$((_warm_chunk_bytes + ${#target} + 1))
+        if [ "$_warm_chunk_bytes" -ge 1000000 ]; then
+            set -x
+            __warm_chunk || break
+            set +x
+        fi
+    done < "${_build_dir}/warm-targets.txt"
+    set -x
+    if [ "$_warm_status" = completed ]; then
+        __warm_chunk || true
+    fi
+
+    printf '{"status":"%s","compiles":%d,"siso_runs":%d,"failed_runs":%d,"seconds":%d}\n' \
+        "$_warm_status" "$total" "$_warm_runs" "$_warm_failed_runs" "$((SECONDS))" \
+        > "${_build_dir}/warm-shard.json"
+    cat "${_build_dir}/warm-shard.json"
+    echo "status=${_warm_status}" >> "${GITHUB_OUTPUT:-/dev/null}"
+}
+
 case "${_ci_step:-}" in
     prepare)
         prepare_tree "${_with_pgo:-true}"
+        ;;
+    prepare-warm)
+        prepare_tree_warm
+        ;;
+    build-warm)
+        compile_warm "${_task_timeout:-18000}"
         ;;
     build)
         compile "${_task_timeout:-18000}"

@@ -111,6 +111,25 @@ runs:
       shell: bash
       run: bash ./.github/scripts/setup-swap.sh
 
+    # The Helium version and helium-linux commit of the tree, which the prepare step wrote (data
+    # from the build container, checked as such): reapi-cache-start also loads what a cache warm-up
+    # of exactly that Helium attested (docs/warm-up.md). Without them the build loads only its
+    # slot's own manifest.
+    - name: Find the Helium version for the cache warm-up's manifests
+      id: helium
+      if: ${{ inputs.step != 'prepare' && inputs.cache != 'off' && inputs.proxy-sha256 != '' }}
+      continue-on-error: true
+      shell: bash
+      run: |
+        . ./scripts/release-env.sh
+        if read_release_env build/release.env \
+            && [[ "$HELIUM_VERSION" =~ ^[0-9]{1,4}(\.[0-9]{1,4}){3}$ ]] \
+            && [[ "$HELIUM_LINUX_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "key=${HELIUM_VERSION}-${HELIUM_LINUX_COMMIT:0:12}" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::no Helium version and commit in build/release.env; not looking for warm-up manifests"
+        fi
+
     # Only around the compile: the prepare step only needs use_remoteexec in its GN args. Only a
     # GitHub-hosted runner writes: build-parts.yml's cache_part jobs attest nothing else.
     - name: Start the remote cache
@@ -122,6 +141,7 @@ runs:
         slot: ${{ inputs.cache-slot }}
         proxy-sha256: ${{ inputs.proxy-sha256 }}
         proxy-commit: ${{ inputs.proxy-commit }}
+        warm-key: ${{ steps.helium.outputs.key }}
         endpoint: ${{ inputs.cache-endpoint }}
         ca-cert: ${{ inputs.cache-ca-cert }}
         client-cert: ${{ inputs.cache-client-cert }}

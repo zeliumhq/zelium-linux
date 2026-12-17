@@ -13,12 +13,16 @@
 #   A build job (contents: read, attestations: read), reapi-cache-start and reapi-cache-stop:
 #     check    whether the cache can run: MODE (read|write), SLOT and the secrets
 #     start    installs the proxy job's binary (PROXY_BIN, checked against PROXY_SHA256), pulls the
-#              slot's manifest, loads it if gh attestation verify accepts it, starts the proxy on
-#              the Docker bridge's gateway and deletes the client key as soon as it serves; writes
-#              mode= and address= to GITHUB_OUTPUT
+#              slot's manifest, loads it if gh attestation verify accepts it (signed by
+#              SIGNER_WORKFLOW, build-parts.yml by default), and with WARM_KEY the manifests that
+#              a cache warm-up of that Helium left in the slots under it, each that verifies
+#              (signed by warm-helium-shard.yml); starts the proxy on the Docker bridge's gateway
+#              and deletes the client key as soon as it serves; writes mode= and address= to
+#              GITHUB_OUTPUT
 #     stop     stops the proxy and adds its summary; fails when the cache server sent a blob whose
 #              SHA-256 didn't match; writes publish=true, manifest= and sha256= when the manifest it
-#              saved may be handed to a cache_part job (BUILD_OK=true, write mode, new results)
+#              saved may be handed to a cache_part job (BUILD_OK=true, write mode, new results),
+#              and the proxy's counters to STATS_OUT when that is set
 #
 #   A cache_part job (ubuntu-latest; id-token and attestations: write; no build code at all),
 #   reapi-cache-publish:
@@ -51,6 +55,14 @@ summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
 trusted_repo=zeliumhq/zelium-linux
 trusted_ref=refs/heads/main
 signer_workflow=build-parts.yml
+# The cache warm-up's shards (warm-helium-cache.yml, docs/warm-up.md) keep their manifests in slots
+# of their own under the build's, SLOT.helium-<version>-<commit>.shard-<n> (<commit>: the first 12
+# hex digits of the helium-linux commit the warm-up compiled), attested by the reusable workflow
+# holding their publish jobs, on main as well. A shard loads its own slot's manifest with
+# SIGNER_WORKFLOW=warm-helium-shard.yml; a build loads them all with WARM_KEY=<version>-<commit>
+# of its own tree, so only a warm-up of exactly that Helium commit counts.
+warm_signer_workflow=warm-helium-shard.yml
+warm_max_shards=8
 
 # The proxy's code comes from zelium's main branch, never from the zelium-ref a build is of.
 proxy_repo=zeliumhq/zelium
@@ -250,26 +262,27 @@ cmd_build() {
     } >> "$output"
 }
 
-# One try at fetching the slot's manifest: untrusted bytes, checked against the server's own
-# pointer only. A missing manifest is no error (-allow-missing).
+# One try at fetching a slot's manifest (the job's own slot, or SLOT and OUT): untrusted bytes,
+# checked against the server's own pointer only. A missing manifest is no error (-allow-missing).
 __pull() {
-    "$proxy" pull-manifest -slot "$(cat "${state}/slot")" -out "${state}/ac.zst" -allow-missing \
-        -timeout 2m "${_upstream[@]}" 2>&1 | tee -a "${state}/pull.log"
+    "$proxy" pull-manifest -slot "${1:-$(cat "${state}/slot")}" -out "${2:-${state}/ac.zst}" \
+        -allow-missing -timeout 2m "${_upstream[@]}" 2>&1 | tee -a "${state}/pull.log"
 }
 
-# Checks the manifest's origin: an attestation by build-parts.yml on main of this repository, made
-# on a GitHub-hosted runner. Returns 0 when it is, 1 when GitHub says it isn't (no attestation of
-# the file, HTTP 404, or none that meets the policy), and 2 when that can't be told (a network or
-# API error, twice, 30 s apart).
+# Checks a manifest's origin (FILE, signed by WORKFLOW; the slot's own manifest, signed by
+# build-parts.yml or SIGNER_WORKFLOW, by default): an attestation by that workflow on main of this
+# repository, made on a GitHub-hosted runner. Returns 0 when it is, 1 when GitHub says it isn't (no
+# attestation of the file, HTTP 404, or none that meets the policy), and 2 when that can't be told
+# (a network or API error, twice, 30 s apart).
 verify_manifest() {
-    local attempt result
+    local file="${1:-${state}/ac.zst}" workflow="${2:-$signer_workflow}" attempt result
 
     for attempt in 1 2; do
-        echo "gh attestation verify ac.zst --repo ${trusted_repo}" \
-            "--signer-workflow ${trusted_repo}/.github/workflows/${signer_workflow}@${trusted_ref}" \
+        echo "gh attestation verify $(basename "$file") --repo ${trusted_repo}" \
+            "--signer-workflow ${trusted_repo}/.github/workflows/${workflow}@${trusted_ref}" \
             "--source-ref ${trusted_ref} --deny-self-hosted-runners"
-        if result="$(gh attestation verify "${state}/ac.zst" --repo "$trusted_repo" \
-                --signer-workflow "${trusted_repo}/.github/workflows/${signer_workflow}@${trusted_ref}" \
+        if result="$(gh attestation verify "$file" --repo "$trusted_repo" \
+                --signer-workflow "${trusted_repo}/.github/workflows/${workflow}@${trusted_ref}" \
                 --source-ref "$trusted_ref" --deny-self-hosted-runners 2>&1)"; then
             echo "$result"
             return 0
@@ -332,12 +345,85 @@ __start_failed() {
     exit "$rc"
 }
 
+# With WARM_KEY (<version>-<commit>, a build of that Helium): pulls the manifests that a cache
+# warm-up left in the slots under this job's, SLOT.helium-WARM_KEY.shard-1 to -8, and keeps each
+# that warm-helium-shard.yml on main attested, as -load-ac-slot arguments in the array _warm_args.
+# Neither a missing nor an unverified one stops anything: the build just has fewer hits. Once the
+# server or GitHub can't be asked, it stops looking. _warm_count and _warm_note say what it found,
+# for the summary.
+pull_warm_manifests() {
+    local slot="$1" i wslot file rc
+
+    _warm_args=()
+    _warm_count=0
+    _warm_note=''
+    if [ -z "${WARM_KEY:-}" ]; then
+        return 0
+    fi
+    if ! [[ "$WARM_KEY" =~ ^[0-9]{1,4}(\.[0-9]{1,4}){3}-[0-9a-f]{12}$ ]]; then
+        warn "WARM_KEY '${WARM_KEY}' is not <Helium version>-<12 hex digits>; no warm-up manifests"
+        return 0
+    fi
+    if ! command -v gh > /dev/null 2>&1; then
+        _warm_note="not loaded: gh is not installed, so they can't be verified"
+        return 0
+    fi
+    for ((i = 1; i <= warm_max_shards; i++)); do
+        wslot="${slot}.helium-${WARM_KEY}.shard-${i}"
+        file="${state}/warm-${i}.zst"
+        if [ "${#wslot}" -gt 64 ]; then
+            warn "the warm-up slot ${wslot} is longer than 64 characters; not looked for"
+            break
+        fi
+        # A digest mismatch is logged as SECURITY: in pull.log, and stop fails the job for it.
+        if ! RETRY_TIMES=2 retry __pull "$wslot" "$file"; then
+            warn "the warm-up manifest of ${wslot} could not be fetched; not looking for more"
+            rm -f "$file"
+            break
+        fi
+        if [ ! -f "$file" ]; then
+            continue
+        fi
+        rc=0
+        verify_manifest "$file" "$warm_signer_workflow" || rc=$?
+        if [ "$rc" -eq 0 ]; then
+            _warm_args+=(-load-ac-slot "${wslot}=${file}")
+            _warm_count=$((_warm_count + 1))
+        elif [ "$rc" -eq 1 ]; then
+            warn "the warm-up manifest of ${wslot} is not attested by ${warm_signer_workflow} on" \
+                "main; not loaded"
+            rm -f "$file"
+        else
+            # GitHub or Sigstore can't be asked: the rest would only wait a minute each as well.
+            warn "the warm-up manifest of ${wslot} could not be checked; not loading any more"
+            rm -f "$file"
+            break
+        fi
+    done
+    if [ "$_warm_count" -gt 0 ]; then
+        _warm_note="${_warm_count} verified (\`${warm_signer_workflow}\` on \`${trusted_ref}\`) for Helium ${WARM_KEY}: \`${slot}.helium-${WARM_KEY}.shard-*\`"
+    else
+        _warm_note="none for Helium ${WARM_KEY}"
+    fi
+}
+
 cmd_start() {
     local mode="${MODE:?}" slot="${SLOT:?}" commit="${PROXY_COMMIT:-unknown}" publish=true
-    local base base_note address bip serve_args rc
+    local base base_note address bip serve_args rc served=false loads=()
 
     trap __start_failed EXIT
     mask_endpoint
+
+    # Which workflow signs this slot's manifests: build-parts.yml's cache_part jobs, or a warm-up
+    # shard's publish job for its own slot.
+    signer_workflow="${SIGNER_WORKFLOW:-build-parts.yml}"
+    case "$signer_workflow" in
+        build-parts.yml|"$warm_signer_workflow") ;;
+        *)
+            echo "::error::SIGNER_WORKFLOW must be build-parts.yml or ${warm_signer_workflow}"
+            return 1
+            ;;
+    esac
 
     if ! [[ "$commit" =~ ^[0-9a-f]{40}$ ]]; then
         commit=unknown
@@ -407,6 +493,13 @@ cmd_start() {
     fi
     rm -f "${state}/ac.new.zst"
 
+    _warm_args=()
+    _warm_count=0
+    _warm_note=''
+    if [ "$base" != unreachable ] && [ "$base" != corrupt ]; then
+        pull_warm_manifests "$slot"
+    fi
+
     # REAPI on the bridge's gateway, for the container; the control endpoint (stop, stats) on the
     # runner's loopback only, which the container can't reach.
     serve_args=(-listen "${bip}:0" -allow-private-listen -control-addr 127.0.0.1:0
@@ -417,21 +510,37 @@ cmd_start() {
         serve_args+=(-allow-write -save-ac "${state}/ac.new.zst")
     fi
     if [ "$base" = verified ]; then
-        if ! __serve "${serve_args[@]}" -load-ac "${state}/ac.zst"; then
+        loads=(-load-ac "${state}/ac.zst")
+    fi
+    # The warm-up's manifests are worth hits only: when the proxy refuses them (one older than
+    # -load-ac-slot), it starts without them, and the slot's own manifest is judged as before.
+    if [ "$_warm_count" -gt 0 ]; then
+        if __serve "${serve_args[@]}" "${loads[@]}" "${_warm_args[@]}"; then
+            served=true
+        else
+            warn "reapi-trust-proxy did not load the warm-up's manifests; starting without them"
+            _warm_note="**not loaded**: ${_warm_count} verified, but reapi-trust-proxy refused them (see its log)"
+            _warm_count=0
+        fi
+    fi
+    if [ "$served" != true ] && [ "$base" = verified ]; then
+        if __serve "${serve_args[@]}" "${loads[@]}"; then
+            served=true
+        else
             # Attested by main but refused by this proxy (a format it doesn't know): kept.
             base=unloadable
             publish=false
             base_note="**not loaded**: verified, but reapi-trust-proxy refused it (see its log); not replaced"
             warn "reapi-trust-proxy did not load the verified manifest; starting without it"
-            __serve "${serve_args[@]}"
         fi
-    else
+    fi
+    if [ "$served" != true ]; then
         __serve "${serve_args[@]}"
     fi
 
     # The proxy holds the key in memory now: nothing of it stays on the disk for the compile.
     delete_pki
-    rm -f "${state}/ac.zst"
+    rm -f "${state}/ac.zst" "${state}"/warm-*.zst
     if [ -e "${state}/pki" ]; then
         echo "::error::could not delete the client key"
         return 1
@@ -465,9 +574,13 @@ cmd_start() {
     fi
     note "| reapi-trust-proxy | \`${proxy_repo}@${commit:0:12}\` (${proxy_branch}) on \`${address}\` |"
     note "| Action-cache manifest | ${base_note} |"
+    if [ -n "$_warm_note" ]; then
+        note "| Warm-up manifests | ${_warm_note} |"
+    fi
     note ""
 
-    echo "reapi-trust-proxy serves ${mode} on ${address}; manifest: ${base}; client key deleted"
+    echo "reapi-trust-proxy serves ${mode} on ${address}; manifest: ${base};" \
+        "warm-up manifests: ${_warm_count}; client key deleted"
     trap - EXIT
 }
 
@@ -481,6 +594,15 @@ cmd_stop() {
         saved=true
     fi
     echo "$stats"
+    # The counters (stop prints "stats: {...}") as JSON for a job that reports them (a warm-up
+    # shard): counts only.
+    if [ -n "${STATS_OUT:-}" ]; then
+        if [[ "$stats" == 'stats: {'* ]]; then
+            printf '%s\n' "${stats#stats: }" > "$STATS_OUT"
+        else
+            echo '{}' > "$STATS_OUT"
+        fi
+    fi
 
     # stop returns once the manifest and summary are written; the process ends right after.
     pid="$(cat "${state}/serve.pid" 2>/dev/null)" || pid=''
