@@ -106,9 +106,12 @@ The browser is then compiled with `autoninja` and packaged by `scripts/package.s
 ### Versions
 
 `<Helium version>-z<revision.txt>`, e.g. `0.23.0.1-z1`; the `.deb` uses `+z` instead of `-z`.
-`revision.txt` goes back to 1 when the zelium update brings a new Helium version, and up by one
-otherwise (`bump.yml` does this). A build of a zelium commit other than the pinned one gets
-`.g<commit>` appended and can't be released.
+`revision.txt` names a version that isn't out yet (no tag or release has it), and `bump.yml` keeps
+it so: back to 1 when the zelium update brings a new Helium version, one past the highest released
+revision when its own is out, and unchanged otherwise, so the zelium commits between two releases
+share the next one's revision. Run `bump.yml` after a release too: with zelium up to date it moves
+only `revision.txt` past the released version. A build of a zelium commit other than the pinned
+one gets `.g<commit>` appended and can't be released.
 
 ## Workflows
 
@@ -119,7 +122,7 @@ otherwise (`bump.yml` does this). A build of a zelium commit other than the pinn
 | `build-single.yml` | Called by `build.yml`: one job that prepares, builds and packages, for self-hosted runners; never released |
 | `repackage.yml` | Packages the build tree a `build.yml` run left behind (its `build-cache-<arch>`) without compiling: [below](#packaging-a-finished-build-again) |
 | `verify.yml` | Prepares the tree without compiling (about 30 min), on pull requests and after `bump.yml` |
-| `bump.yml` | Moves `zelium` to the newest commit of a branch, bumps `revision.txt`, opens a PR |
+| `bump.yml` | Moves `zelium` to the newest commit of a branch, keeps `revision.txt` on an unreleased version, opens a PR (or pushes) |
 | `flake.yml` | Points the [Nix flake](#nix-and-nixos) at a release of `main` (`nix/sources.json`), once its tarballs' provenance checks out; called by `build.yml` and `repackage.yml` after a release |
 
 The parts mode is Helium's: a GitHub-hosted job stops after 6 h, so each job compiles for 5 h,
@@ -135,7 +138,8 @@ the architectures are inputs of `build.yml`:
   Off builds without any cache, and so does any build of a `zelium-ref`.
 - `do-release`: publish a GitHub release when every architecture built, in `parts` mode on
   `ubuntu-latest`, `ubuntu-24.04` or `ubuntu-22.04` (the only builds whose packages are attested).
-  The tag is the version, so bump `revision.txt` before building the same zelium commit again.
+  The tag is the version, so run `bump.yml` (it moves `revision.txt` past a released version)
+  before building again.
 
 ### Packaging a finished build again
 
