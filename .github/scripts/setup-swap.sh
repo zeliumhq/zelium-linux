@@ -1,6 +1,6 @@
 #!/bin/bash
-# Adds a swapfile on a GitHub-hosted runner right before the compile, so that the ThinLTO link of
-# chrome slows down instead of being killed when memory runs out: a public repository's standard
+# Adds a swapfile on a GitHub-hosted runner right before the compile, with zswap in front of it, so
+# that the ThinLTO link of chrome slows down instead of being killed when memory runs out: a public repository's standard
 # runner has 16 GB of memory and 3-4 GB of swap, a private repository's 7 GB.
 #
 # Runners with less than 32 GB of memory get their swap topped up to ZELIUM_SWAP_GB in all
@@ -39,6 +39,35 @@ finish() {
     exit 0
 }
 
+# zswap (the kernel's Documentation/admin-guide/mm/zswap.rst): a page on its way to swap is
+# compressed into a pool in memory, of at most max_pool_percent of it, and only what doesn't fit
+# there goes on to the swap file. A runner's disk is slow enough that swapping during a warm
+# build's links stalled the whole machine, the runner's agent too, until GitHub gave the job up
+# ("lost communication with the server"); compressed pages cost CPU time instead. Without zswap
+# in the kernel this only warns.
+enable_zswap() {
+    local p=/sys/module/zswap/parameters c
+    if [ ! -e "$p/enabled" ]; then
+        echo "::warning::no zswap in this kernel: swapped memory goes to disk as it is"
+        return 0
+    fi
+    # zsmalloc packs compressed pages densely; zbud, an older default, at most two to a page.
+    if [ -e "$p/zpool" ]; then
+        echo zsmalloc | sudo tee "$p/zpool" >/dev/null 2>&1 || true
+    fi
+    for c in zstd lz4 lzo-rle; do
+        if echo "$c" | sudo tee "$p/compressor" >/dev/null 2>&1; then
+            break
+        fi
+    done
+    echo "${ZELIUM_ZSWAP_POOL_PERCENT:-25}" | sudo tee "$p/max_pool_percent" >/dev/null 2>&1 || true
+    if echo Y | sudo tee "$p/enabled" >/dev/null 2>&1 && [ "$(cat "$p/enabled")" = Y ]; then
+        echo "zswap on: $(cat "$p/compressor")$([ -e "$p/zpool" ] && echo " in $(cat "$p/zpool")"), a pool of at most $(cat "$p/max_pool_percent")% of memory"
+    else
+        echo "::warning::could not turn zswap on: swapped memory goes to disk as it is"
+    fi
+}
+
 mem_kib=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
 swap_kib=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)
 echo "memory $(gib "$mem_kib") GiB, swap $(gib "$swap_kib") GiB"
@@ -47,6 +76,8 @@ if [ "$mem_kib" -ge $((32 * gib_kib)) ]; then
     echo "enough memory, no swap added"
     finish
 fi
+
+enable_zswap
 
 for file in /mnt/swapfile.zelium /swapfile.zelium; do
     if swapon --show=NAME --noheadings | grep -qxF "$file"; then
