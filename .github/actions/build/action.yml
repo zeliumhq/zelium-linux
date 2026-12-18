@@ -240,13 +240,10 @@ runs:
         fi
         echo "compiling for at most ${_task_timeout} s"
         export _task_timeout
-        # The runner's memory every 10 seconds, and the kernel's warnings as they come, in this
-        # step's log (memwatch.sh, kernwatch.sh).
-        bash ./.github/scripts/memwatch.sh 10 &
+        # The runner's memory once a minute, in this step's log (memwatch.sh).
+        bash ./.github/scripts/memwatch.sh 60 &
         memwatch=$!
-        bash ./.github/scripts/kernwatch.sh &
-        kernwatch=$!
-        trap 'kill "$memwatch" "$kernwatch" 2>/dev/null || true' EXIT
+        trap 'kill "$memwatch" 2>/dev/null || true' EXIT
         bash ./scripts/docker-build.sh
 
     # Also after a failed compile, for its summary; a part that stopped at its deadline succeeded

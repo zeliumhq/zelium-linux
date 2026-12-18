@@ -5,11 +5,9 @@
 # before, major page faults a second, the share of that time in which every task waited for memory
 # and for the disk (the kernel's pressure stall information, "full"), processes the kernel killed
 # for memory since then (in the whole system or a container that hit its limit), and the four
-# programs that use the most memory (with the number of their processes). A second line is about
-# the network and the disk: traffic in and out, through docker0, TCP retransmits, connections and
-# their buffers, connections the kernel tracks, and free disk space. The build step runs it beside
-# the compile, so that a job the runner gave up on ("The hosted runner lost communication with the
-# server") still shows in its log how all that went until then.
+# programs that use the most memory (with the number of their processes). The build step runs it
+# beside the compile, so that a job the runner gave up on ("The hosted runner lost communication
+# with the server") still shows in its log how memory went until then.
 set -u
 
 interval="${1:-60}"
@@ -31,28 +29,12 @@ stalled() {
     sed -n 's/^full .*total=\([0-9]*\).*/\1/p' "/proc/pressure/$1" 2>/dev/null | grep . || echo 0
 }
 
-# Bytes the machine's own network interfaces received and sent (not lo, Docker's bridges or their
-# veths), bytes through docker0 (between the build container and the cache proxy, both ways), and
-# TCP segments sent again, since boot.
-net_counters() {
-    # "%6s:" before the counters, so a long name has no space before it or after the colon. On
-    # Azure, eth0 already counts what its accelerated-networking twin (enP…) carries.
-    { awk 'NR > 2 { sub(/:/, " ")
-            if ($1 == "docker0") { d += $2 + $10 }
-            else if ($1 != "lo" && $1 !~ /^(veth|br-|docker|enP)/) { r += $2; t += $10 } }
-        END { printf "%d %d %d ", r, t, d }' /proc/net/dev
-      awk '$1 == "Tcp:" && $2 ~ /^[0-9]+$/ { print $13 }' /proc/net/snmp; } 2>/dev/null \
-        | grep -E '^[0-9]+ [0-9]+ [0-9]+ [0-9]+$' || echo 0 0 0 0
-}
-
 page_kib=$(($(getconf PAGESIZE) / 1024))
 
 # One line about the time since the counters' last values.
 report() {
     local now_in now_out now_kills now_faults now_stall now_io elapsed biggest
-    local now_rx now_tx now_bridge now_retrans estab tcp_pages conntrack free_gib
     read -r now_in now_out now_kills now_faults < <(counters)
-    read -r now_rx now_tx now_bridge now_retrans < <(net_counters)
     now_stall=$(stalled memory)
     now_io=$(stalled io)
     elapsed=$((SECONDS - last_time))
@@ -81,19 +63,6 @@ report() {
                 zswap / 1048576, in_kib / 1024, out_kib / 1024, faults / elapsed,
                 stall_us / (elapsed * 10000), io_us / (elapsed * 10000), kills, biggest
         }' /proc/meminfo
-    estab="$(awk '$1 == "Tcp:" && $2 ~ /^[0-9]+$/ { print $10 }' /proc/net/snmp 2>/dev/null)"
-    tcp_pages="$(awk '$1 == "TCP:" { for (i = 2; i < NF; i++) if ($i == "mem") print $(i + 1) }' \
-        /proc/net/sockstat 2>/dev/null)"
-    conntrack="$(cat /proc/sys/net/netfilter/nf_conntrack_count 2>/dev/null || echo -)"
-    free_gib="$(df -Pk / 2>/dev/null | awk 'NR == 2 { printf "%d", $4 / 1048576 }')"
-    printf 'netwatch: in %d MB/s, out %d MB/s, %d MB/s through docker0, %d TCP segments sent again/s, %s TCP connections in %d MiB of buffers, %s tracked connections, %s GiB free on /\n' \
-        $(((now_rx - last_rx) / elapsed / 1000000)) $(((now_tx - last_tx) / elapsed / 1000000)) \
-        $(((now_bridge - last_bridge) / elapsed / 1000000)) $(((now_retrans - last_retrans) / elapsed)) \
-        "${estab:-?}" $(( ${tcp_pages:-0} * page_kib / 1024 )) "$conntrack" "${free_gib:-?}"
-    last_rx=$now_rx
-    last_tx=$now_tx
-    last_bridge=$now_bridge
-    last_retrans=$now_retrans
     last_in=$now_in
     last_out=$now_out
     last_kills=$now_kills
@@ -104,7 +73,6 @@ report() {
 }
 
 read -r last_in last_out last_kills last_faults < <(counters)
-read -r last_rx last_tx last_bridge last_retrans < <(net_counters)
 last_stall=$(stalled memory)
 last_io=$(stalled io)
 last_time=$SECONDS

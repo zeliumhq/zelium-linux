@@ -44,74 +44,23 @@ siso_state_report() {
     fi
 }
 
-# One siso run over the targets after TIMEOUT_S: siso_run TIMEOUT_S TARGET... (TIMEOUT_S 0: without
-# a time limit).
-siso_run() {
-    local timeout_s="$1"
-    shift
-    if [ "$timeout_s" -gt 0 ]; then
-        timeout -k 5m -s INT "${timeout_s}s" \
-            python3 third_party/depot_tools/autoninja.py -C out/Default "${_siso_flags[@]}" "$@"
-    else
-        python3 third_party/depot_tools/autoninja.py -C out/Default "${_siso_flags[@]}" "$@"
-    fi
-}
-
 compile() {
-    local timeout_s="$1" rc timed_out=false started="$SECONDS" mem_mb first target left
+    local timeout_s="$1" rc timed_out=false started="$SECONDS"
 
     cd "$_src_dir"
     export SISO_PATH="${_src_dir}/third_party/siso/cipd/siso"
     siso_cache_flags
 
-    # A GitHub-hosted runner has 16 GB. When a warm build misses the cache for chrome/browser (a
-    # change to a generated header), it compiles the heaviest files there (browser_prefs.cc,
-    # profile_impl.cc) while lld links v8_context_snapshot_generator in 6 GB beside siso's 4.5 GB,
-    # and the runner stopped answering three times at that point. With less than 24 GB, siso runs 3
-    # local jobs instead of one per core and keeps its Go heap under 3 GiB. The warm-up, which
-    # links nothing, keeps all of them.
-    mem_mb="$(awk '$1 == "MemTotal:" { print int($2 / 1024) }' /proc/meminfo)"
-    if [[ "$mem_mb" =~ ^[0-9]+$ ]] && [ "$mem_mb" -lt 24576 ]; then
-        export SISO_LIMITS=local=3 GOMEMLIMIT=3GiB
-        echo "${mem_mb} MiB of memory: SISO_LIMITS=${SISO_LIMITS} GOMEMLIMIT=${GOMEMLIMIT}"
-    fi
-
-    # Those limits did not stop it: the runner went silent five times out of five less than a
-    # minute into lld's link of v8_context_snapshot_generator or code_cache_generator (ThinLTO,
-    # 6 GB and growing) while compiles ran beside it, with 7 GiB still available 10 s before. So
-    # siso first builds just these two (where the tree has them), and their links run with
-    # nothing else left to do; then the rest. In a later part the first run finds them done.
-    first=()
-    for target in tools/v8_context_snapshot:v8_context_snapshot_generator \
-            tools/code_cache_generator:code_cache_generator; do
-        # GN's alias "build tools/…$:…: phony ./FILE" names the executable's path.
-        target="$(awk -v rule="build ${target/:/\$:}:" '$1 " " $2 == rule && $3 == "phony" {
-            sub(/^\.\//, "", $4); print $4; exit }' out/Default/build.ninja)"
-        if [[ "$target" =~ ^[A-Za-z0-9_./+][A-Za-z0-9_./+-]*$ ]]; then
-            first+=("$target")
-        fi
-    done
-
     set +e
-    rc=0
-    if [ ${#first[@]} -gt 0 ]; then
-        echo "linking ${first[*]} before the rest"
-        siso_run "$timeout_s" "${first[@]}"
-        rc=$?
-        siso_state_report
+    if [ "$timeout_s" -gt 0 ]; then
+        timeout -k 5m -s INT "${timeout_s}s" \
+            python3 third_party/depot_tools/autoninja.py -C out/Default "${_siso_flags[@]}" \
+            chrome chromedriver
+    else
+        python3 third_party/depot_tools/autoninja.py -C out/Default "${_siso_flags[@]}" \
+            chrome chromedriver
     fi
-    if [ "$rc" -eq 0 ]; then
-        left=0
-        if [ "$timeout_s" -gt 0 ]; then
-            left=$((timeout_s - (SECONDS - started)))
-        fi
-        if [ "$timeout_s" -gt 0 ] && [ "$left" -lt 1 ]; then
-            rc=124
-        else
-            siso_run "$left" chrome chromedriver
-            rc=$?
-        fi
-    fi
+    rc=$?
     set -e
 
     siso_state_report
