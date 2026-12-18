@@ -123,6 +123,7 @@ one gets `.g<commit>` appended and can't be released.
 | `build-single.yml` | Called by `build.yml`: one job that prepares, builds and packages, for self-hosted runners; never released |
 | `repackage.yml` | Packages the build tree a `build.yml` run left behind (its `build-cache-<arch>`) without compiling: [below](#packaging-a-finished-build-again) |
 | `verify.yml` | Prepares the tree without compiling (about 30 min), on pull requests and after `bump.yml` |
+| `smoke.yml` | Starts a build's packages on a fresh GitHub-hosted runner before they are released: [below](#smoke-test) |
 | `warm-helium-cache.yml` | Fills the remote cache for a new Helium release before zelium is ported to it: [below](#cache-warm-up-for-a-new-helium) |
 | `warm-helium-shard.yml` | Called by `warm-helium-cache.yml`: one shard's compiles, and the job that attests and publishes its manifest |
 | `cache-check.yml` | Starts and stops the remote cache as a build part would, without compiling: whether a slot's manifest (and a warm-up's) verifies and loads |
@@ -144,7 +145,42 @@ the architectures are inputs of `build.yml`:
 - `do-release`: publish a GitHub release when every architecture built, in `parts` mode on
   `ubuntu-latest`, `ubuntu-24.04` or `ubuntu-22.04` (the only builds whose packages are attested).
   The tag is the version, so run `bump.yml` (it moves `revision.txt` past a released version)
-  before building again.
+  before building again. Nothing is released unless the [smoke test](#smoke-test) of the same
+  run passed. The release job makes the tag itself, then the release on it: see
+  [Tags and main's workflows](#tags-and-mains-workflows).
+
+### Smoke test
+
+`smoke.yml` (`.github/scripts/smoke-packages.sh`, `.github/scripts/smoke.py`) runs in every
+chained `build.yml` and `repackage.yml` run once the packages are there, on `ubuntu-24.04`
+(`ubuntu-24.04-arm` for arm64), with no secret and no write permission, in about 3 minutes:
+
+1. the `.deb` installed with apt, with its AppArmor profile, so the sandbox works under Ubuntu's
+   restriction of unprivileged user namespaces; then, with that restriction lifted, the tarball
+   unpacked and the AppImage;
+2. each package's files: the binary, `zelium`, the wrapper, `zelium.desktop` (Name, Icon), the
+   paks, `icudtl.dat`, the V8 snapshot, a locale and the icons at every size;
+3. each one started headless with a new profile: `--version` names the version, the DevTools
+   endpoint answers, `chrome://version` shows Zelium, Helium's version and Chromium's,
+   `chrome://sandbox` says it is sandboxed, a page from a local server runs its script, a
+   screenshot is taken, the browser lives 30 seconds without a crash or a crash dump, and
+   `Browser.close` ends it with status 0.
+
+A failure to start, connect or load the page is tried once more with a new profile; a crash, a
+hang or a wrong version is not. The release job needs it to pass. To test the packages of an
+earlier run: `gh workflow run smoke.yml --ref main -f run-id=<run> -f arch=x86_64`.
+
+### Tags and main's workflows
+
+GitHub refuses `GITHUB_TOKEN` a new ref (HTTP 403, "Resource not accessible by integration") on a
+commit whose `.github/workflows` differ from main's, unless a branch or another ref that isn't a
+tag points at that commit already. A build runs for an hour or more and main can change
+meanwhile, so the `anchor` job of a releasing run points `refs/zelium-builds/<run id>` at the
+commit in its first minute, while it is main's newest; the release job tags the commit
+(`POST git/refs`), creates the release on that tag and deletes the ref
+(`.github/scripts/release-anchor.sh`). If the ref could not be made and the workflows changed,
+the release job fails and prints the command that makes the tag with a token that may change
+workflows; run it and re-run the job.
 
 ### Packaging a finished build again
 

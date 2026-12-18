@@ -206,7 +206,7 @@ make_tag() {
         return 0
     fi
     echo "$out"
-    if [[ "$out" == *"HTTP 403"* ]]; then
+    if [[ "$out" == *"HTTP 403"*"Resource not accessible by integration"* ]]; then
         changed="$(git fetch -q origin main && git diff --name-only "$GITHUB_SHA" FETCH_HEAD \
             -- .github/workflows | tr '\n' ' ' || true)"
         echo "::error::GitHub refused this job the tag ${tag} on ${GITHUB_SHA} (HTTP 403):" \

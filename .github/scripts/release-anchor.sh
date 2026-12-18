@@ -50,11 +50,14 @@ case "${1:-}" in
         for old in $old_refs; do
             run="${old##*/}"
             [[ "$run" =~ ^[0-9]+$ ]] && [ "$run" != "$GITHUB_RUN_ID" ] || continue
-            created="$(gh api "repos/${repo}/actions/runs/${run}" --jq .created_at 2>/dev/null || true)"
-            if [ -z "$created" ] || [ "$(date -d "$created" +%s)" -lt "$cutoff" ]; then
-                gh api -X DELETE "repos/${repo}/git/${old}" --silent \
-                    && echo "deleted ${old}, of a run over ${max_age_days} days old (or gone)" || true
+            # Only a run that is old or gone (404): one that can't be looked up now keeps its ref.
+            if created="$(gh api "repos/${repo}/actions/runs/${run}" --jq .created_at 2>&1)"; then
+                [ "$(date -d "$created" +%s)" -lt "$cutoff" ] || continue
+            elif [[ "$created" != *"HTTP 404"* ]]; then
+                continue
             fi
+            gh api -X DELETE "repos/${repo}/git/${old}" --silent \
+                && echo "deleted ${old}, of a run over ${max_age_days} days old (or gone)" || true
         done
         ;;
     delete)

@@ -8,9 +8,11 @@
 #
 # Packaging the same build twice gives the same bytes, signatures aside (a GPG signature holds the
 # time it was made): every file and folder gets the time SOURCE_DATE_EPOCH (docker-package.sh sets
-# it to the commit's), the tarball lists them in name order with root as their owner, xz runs a
-# fixed number of threads, the symbols zip is written in name order, and dpkg-deb, which the
-# .deb's debbuild runs, takes SOURCE_DATE_EPOCH itself.
+# it to the commit's; in the AppImage mksquashfs sets it), the tarball lists them in name order
+# with root as their owner, xz runs a fixed number of threads, the symbols zip is written in name
+# order, and dpkg-deb, which the .deb's debbuild runs, takes SOURCE_DATE_EPOCH itself. The
+# AppImage's runtime is type2-runtime's continuous release of when the packaging image was built
+# (docker/package.Dockerfile), so a new image can change the AppImage's first megabyte.
 #
 # The browser's binary is `zelium`, with zelium's desktop file, app id and profile directory built
 # in (zelium's docs/product-name.md). A zelium from before that rename (2026-12-18) builds Helium's
@@ -216,9 +218,7 @@ for icon in "$_app_dir/opt/zelium"/product_logo_*.png; do
     cp "$icon" "$_app_dir/usr/share/icons/hicolor/${size}x${size}/apps/zelium.png"
 done
 cp "$_app_dir/opt/zelium/product_logo_256.png" "$_app_dir/zelium.png"
-# appimagetool would make the link itself, with the time it ran.
 ln -sfn zelium.png "$_app_dir/.DirIcon"
-_stamp "$_app_dir"
 
 export APPIMAGETOOL_APP_NAME="Zelium"
 export VERSION="$_version"
@@ -242,10 +242,12 @@ if [ -f "$_runtime" ]; then
     _appimage_args+=(--runtime-file "$_runtime")
 fi
 
-# Without SOURCE_DATE_EPOCH: appimagetool already gives mksquashfs a creation time (-mkfs-time 0),
-# and mksquashfs refuses both at once. The files keep their stamped times.
+# appimagetool writes zelium.desktop again (and so the AppDir) just before mksquashfs, so the files
+# get their time from mksquashfs (-all-time). Without SOURCE_DATE_EPOCH, which mksquashfs refuses
+# next to that and to the creation time appimagetool gives it (-mkfs-time 0).
 env -u SOURCE_DATE_EPOCH appimagetool \
     -u "$_update_info" \
+    --mksquashfs-opt -all-time --mksquashfs-opt "$_epoch" \
     "${_appimage_args[@]}" \
     "$@" \
     "$_app_dir" \
