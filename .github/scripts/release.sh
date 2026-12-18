@@ -61,9 +61,20 @@ if [ "${ZELIUM_PINNED}" != true ]; then
 fi
 
 tag="${ZELIUM_VERSION}"
-if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-    || git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
     echo "::error::release $tag exists already; bump revision.txt (the bump workflow does) and build again"
+    exit 1
+fi
+# A tag without a release is taken over only when it is on this very commit: an earlier attempt of
+# this job made it, or someone did by hand after GitHub refused this job the tag (below).
+tag_commit() {
+    git ls-remote --tags origin "refs/tags/$1" "refs/tags/$1^{}" \
+        | awk '{ sha = $1 } /\^\{\}$/ { peeled = $1 } END { print (peeled != "" ? peeled : sha) }'
+}
+existing="$(tag_commit "$tag")"
+if [ -n "$existing" ] && [ "$existing" != "$GITHUB_SHA" ]; then
+    echo "::error::tag $tag exists already, on ${existing}, not this build's ${GITHUB_SHA}; bump" \
+        "revision.txt (the bump workflow does) and build again"
     exit 1
 fi
 
@@ -109,7 +120,7 @@ ls -la "$files_dir"
 
 run_url="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 zelium_url="https://github.com/zeliumhq/zelium"
-prev_tag="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+prev_tag="$(git describe --tags --abbrev=0 --exclude "$tag" 2>/dev/null || true)"
 signed=no
 for file in "${files[@]}"; do
     case "$file" in *.asc) signed=yes;; esac
@@ -177,10 +188,37 @@ done
     fi
 } | tee release-notes.md
 
-args=(--title "Zelium ${ZELIUM_VERSION}" --notes-file release-notes.md --target "${GITHUB_SHA}")
+args=(--title "Zelium ${ZELIUM_VERSION}" --notes-file release-notes.md --verify-tag)
 if [ "${PRERELEASE:-true}" = true ]; then
     args+=(--prerelease)
 fi
+
+# The tag first, then the release on it. GitHub refuses GITHUB_TOKEN a new ref on a commit whose
+# .github/workflows differ from main's, unless a branch or another ref that is not a tag points at
+# that commit (release-anchor.sh, which build.yml and repackage.yml run at their start, makes
+# one). Without it, after main's workflows changed during the build, a person makes the tag.
+make_tag() {
+    local out
+    [ "$(tag_commit "$tag")" != "$GITHUB_SHA" ] || return 0
+    if out="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${tag}" \
+        -f "sha=${GITHUB_SHA}" 2>&1)"; then
+        echo "tagged ${GITHUB_SHA} as ${tag}"
+        return 0
+    fi
+    echo "$out"
+    if [[ "$out" == *"HTTP 403"*"Resource not accessible by integration"* ]]; then
+        changed="$(git fetch -q origin main && git diff --name-only "$GITHUB_SHA" FETCH_HEAD \
+            -- .github/workflows | tr '\n' ' ' || true)"
+        echo "::error::GitHub refused this job the tag ${tag} on ${GITHUB_SHA} (HTTP 403):" \
+            "main's .github/workflows differ from this commit's (${changed:-?}), and no" \
+            "refs/zelium-builds/${GITHUB_RUN_ID} points at it. Make the tag with a token that may" \
+            "change workflows, then re-run this job: gh api -X POST" \
+            "repos/${GITHUB_REPOSITORY}/git/refs -f ref=refs/tags/${tag} -f sha=${GITHUB_SHA}"
+        exit 1
+    fi
+    return 1
+}
+RETRY_TIMES=3 retry make_tag
 
 # gh keeps the release a draft until all its files are up and deletes that draft when an upload
 # fails, so a failed attempt can simply be repeated. A release with the tag that is there before
@@ -195,6 +233,10 @@ create_release() {
 }
 
 RETRY_TIMES=3 retry create_release
+
+# The tag is there: the run's anchor has done its job.
+bash "$(dirname "${BASH_SOURCE[0]}")/release-anchor.sh" delete \
+    || echo "::warning::could not delete refs/zelium-builds/${GITHUB_RUN_ID}"
 
 # For the flake job that follows (flake.yml), which points the Nix flake at this release.
 echo "tag=${tag}" >> "${GITHUB_OUTPUT:-/dev/null}"

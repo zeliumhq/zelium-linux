@@ -45,7 +45,7 @@ on:
         default: true
       thinlto-check:
         description: >-
-          Whether build.yml's thinlto_check links helium again without the ThinLTO cache and
+          Whether thinlto_check links helium again without the ThinLTO cache and
           compares (README.md, "ThinLTO cache"): auto, always or never
         required: false
         type: string
@@ -57,13 +57,10 @@ on:
         required: false
         type: boolean
         default: false
-    outputs:
-      thinlto-check:
-        description: "'true' when build.yml's thinlto_check should check this build's link"
-        value: ${{ jobs.thinlto_plan.outputs.check }}
-      proxy-sha256:
-        description: "The proxy job's sha256 output, for build.yml's thinlto_check"
-        value: ${{ jobs.proxy.outputs.sha256 }}
+      cold-link:
+        description: Skip restoring ThinLTO objects, even when the compile cache is enabled
+        required: true
+        type: boolean
     secrets:
       ZELIUM_REPO_TOKEN:
         required: false
@@ -86,6 +83,7 @@ permissions:
 
 env:
   ARCH: ${{ inputs.arch }}
+  COLD_LINK: ${{ inputs.cold-link && 'true' || 'false' }}
   # The remote compile cache (.github/actions/reapi-cache-start). Only a build of main and of the
   # pinned zelium on one of GitHub's own runner labels writes (the list below, again in the
   # cache_part and attest jobs): it stores its compile results, and a cache_part job attests and
@@ -915,9 +913,11 @@ jobs:
   # Only for a write build, like the cache_part jobs.
   thinlto_publish:
     name: Publish the ThinLTO cache
-    needs: [proxy, build_part_01, build_part_02, build_part_03, build_part_04, build_part_05, build_part_06, build_part_07, build_part_08, build_part_09, build_part_10]
+    needs: [proxy, thinlto_plan, thinlto_check, package, build_part_01, build_part_02, build_part_03, build_part_04, build_part_05, build_part_06, build_part_07, build_part_08, build_part_09, build_part_10]
     if: >-
-      ${{ !cancelled() && contains(needs.*.outputs.thinlto, 'true')
+      ${{ !cancelled() && needs.package.result == 'success' && contains(needs.*.outputs.thinlto, 'true')
+      && (join(needs.*.outputs.thinlto-base, '') == 'cold'
+          || (needs.thinlto_plan.outputs.check == 'true' && needs.thinlto_check.result == 'success'))
       && needs.proxy.outputs.sha256 != '' && inputs.use-cache && inputs.zelium-ref == ''
       && github.ref == 'refs/heads/main' && !inputs.repro
       && contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) }}
@@ -952,7 +952,7 @@ jobs:
           client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
           client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
 
-  # Whether build.yml's thinlto_check links this build's helium once more without the ThinLTO cache
+  # Whether thinlto_check links this build's helium once more without the ThinLTO cache
   # and compares (.github/scripts/thinlto-plan.sh): only a build that linked with a restored cache,
   # until three checks in a row passed, then weekly. Reads earlier runs' jobs only; x86_64 write
   # builds only.
@@ -971,6 +971,7 @@ jobs:
       actions: read
     outputs:
       check: ${{ steps.plan.outputs.check }}
+      base: ${{ join(needs.*.outputs.thinlto-base, '') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -985,6 +986,25 @@ jobs:
           # Only the part that linked reports it: the SHA-256 of the archive it restored, or cold.
           THINLTO_BASE: ${{ join(needs.*.outputs.thinlto-base, '') }}
         run: bash ./.github/scripts/thinlto-plan.sh
+
+  # Check each architecture here so a matrix cannot lose a verdict. The check deletes
+  # the tree, so packaging must finish reading it first.
+  thinlto_check:
+    name: ThinLTO cache
+    needs: [proxy, package, thinlto_plan]
+    if: >-
+      ${{ !cancelled() && needs.package.result == 'success'
+      && needs.thinlto_plan.outputs.check == 'true' }}
+    uses: ./.github/workflows/thinlto-check.yml
+    secrets: inherit
+    permissions:
+      contents: read
+      actions: write
+    with:
+      arch: ${{ inputs.arch }}
+      runs-on: ${{ inputs.runs-on }}
+      slot: ${{ format('linux-x86_64-official{0}', !inputs.pgo && '-nopgo' || '') }}
+      proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
 
   # The part that completed the build succeeded, and none failed.
   package:
@@ -1010,11 +1030,11 @@ jobs:
         id: package
         with:
           gpg-private-key: >-
-            ${{ inputs.zelium-ref == '' &&
+            ${{ inputs.cold-link && !inputs.repro && github.ref == 'refs/heads/main' && inputs.zelium-ref == '' &&
             contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) &&
             secrets.GPG_PRIVATE_KEY || '' }}
           gpg-passphrase: >-
-            ${{ inputs.zelium-ref == '' &&
+            ${{ inputs.cold-link && !inputs.repro && github.ref == 'refs/heads/main' && inputs.zelium-ref == '' &&
             contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) &&
             secrets.GPG_PASSPHRASE || '' }}
 
@@ -1025,9 +1045,11 @@ jobs:
   # zelium on a GitHub-hosted label, the only kind the release job takes.
   attest:
     name: Attest the packages
-    needs: package
+    needs: [package, thinlto_plan, thinlto_check]
     if: >-
       ${{ !cancelled() && needs.package.result == 'success' && inputs.zelium-ref == ''
+      && (inputs.cold-link || inputs.arch != 'x86_64' || !inputs.use-cache
+          || needs.thinlto_plan.outputs.base == 'cold' || needs.thinlto_check.result == 'success')
       && contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -1053,7 +1075,7 @@ jobs:
           subject-checksums: ${{ runner.temp }}/checksums.txt
 
   # Only once packaging worked: until then "Re-run failed jobs" can package the tree again. A build
-  # that build.yml's thinlto_check links again leaves the tree to that job, which deletes it.
+  # that thinlto_check links again leaves the tree to that job, which deletes it.
   cleanup:
     name: Delete the build tree
     needs: [package, thinlto_plan]

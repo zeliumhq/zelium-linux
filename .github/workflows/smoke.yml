@@ -1,0 +1,105 @@
+name: Smoke test
+
+# Starts the packages of a build on a GitHub-hosted runner and checks that they work: the .deb
+# installed, the tarball and the AppImage, each headless with its sandbox
+# (.github/scripts/smoke-packages.sh and smoke.py). build.yml and repackage.yml release nothing that
+# fails it. By hand, with run-id, it tests the packages of an earlier run without building again.
+#
+# It runs the build's code with no secret and no write permission.
+
+on:
+  workflow_call:
+    inputs:
+      arch:
+        required: true
+        type: string
+      run-id:
+        description: "The run whose packages to test; empty for the calling run"
+        required: false
+        type: string
+        default: ""
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: "The build.yml or repackage.yml run whose packages to test (the number in its URL)"
+        required: true
+        type: string
+      arch:
+        description: "Which of its packages (arm64 runs on GitHub's arm64 runner)"
+        type: choice
+        options: [x86_64, arm64]
+        default: x86_64
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  smoke:
+    name: Smoke test (${{ inputs.arch }})
+    runs-on: ${{ inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read  # the artifacts of another run (run-id)
+    steps:
+      - name: Check the inputs
+        env:
+          RUN_ID: ${{ inputs.run-id }}
+          ARCH: ${{ inputs.arch }}
+        run: |
+          if ! [[ "$RUN_ID" =~ ^[0-9]*$ ]] || ! [[ "$ARCH" =~ ^(x86_64|arm64)$ ]]; then
+            echo "::error::run-id must be a run's number and arch x86_64 or arm64"
+            exit 1
+          fi
+          echo "Testing the ${ARCH} packages of run ${RUN_ID:-$GITHUB_RUN_ID}" \
+            "(https://github.com/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID:-$GITHUB_RUN_ID})"
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download the release info
+        uses: ./.github/actions/download-artifact
+        with:
+          name: zelium-release-info-${{ inputs.arch }}
+          path: ${{ runner.temp }}/packages
+          run-id: ${{ inputs.run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Download the tarball
+        uses: ./.github/actions/download-artifact
+        with:
+          pattern: zelium-*-${{ inputs.arch }}-linux
+          path: ${{ runner.temp }}/packages
+          merge-multiple: true
+          run-id: ${{ inputs.run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Download the AppImage
+        uses: ./.github/actions/download-artifact
+        with:
+          pattern: zelium-*-${{ inputs.arch }}-AppImage
+          path: ${{ runner.temp }}/packages
+          merge-multiple: true
+          run-id: ${{ inputs.run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Download the .deb
+        uses: ./.github/actions/download-artifact
+        with:
+          pattern: zelium-*-${{ inputs.arch }}-deb
+          path: ${{ runner.temp }}/packages
+          merge-multiple: true
+          run-id: ${{ inputs.run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Smoke test
+        env:
+          ARCH: ${{ inputs.arch }}
+        run: |
+          ls -la "$RUNNER_TEMP/packages"
+          bash ./.github/scripts/smoke-packages.sh "$RUNNER_TEMP/packages" "$ARCH"

@@ -1,9 +1,8 @@
 name: Check the ThinLTO cache
 
-# Whether the linker's ThinLTO cache changed a build's output (README.md, "ThinLTO cache"): build.yml
-# calls this after a build of main that build-parts.yml's thinlto_plan picked, while the release
-# goes on without waiting. It takes the tree that build handed over (the build-cache artifact, which
-# build-parts.yml's cleanup left for it), links helium once more with an empty ThinLTO cache, and
+# Whether the linker's ThinLTO cache changed a build's output (README.md, "ThinLTO cache"): build-parts.yml
+# calls this after packaging and before it can attest or publish a restored link cache.
+# It takes the build-cache artifact, links helium once more with an empty ThinLTO cache, and
 # compares the binary and every cache entry the cold link wrote with the one of the same key that
 # the build's link read or wrote. Chromium warns that the cache can make builds non-deterministic
 # (build/config/compiler/BUILD.gn, crbug.com/1486045); this measures whether it does here.

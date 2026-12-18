@@ -123,10 +123,11 @@ one gets `.g<commit>` appended and can't be released.
 | `build-single.yml` | Called by `build.yml`: one job that prepares, builds and packages, for self-hosted runners; never released |
 | `repackage.yml` | Packages the build tree a `build.yml` run left behind (its `build-cache-<arch>`) without compiling: [below](#packaging-a-finished-build-again) |
 | `verify.yml` | Prepares the tree without compiling (about 30 min), on pull requests and after `bump.yml` |
+| `smoke.yml` | Starts a build's packages on a fresh GitHub-hosted runner before they are released: [below](#smoke-test) |
 | `warm-helium-cache.yml` | Fills the remote cache for a new Helium release before zelium is ported to it: [below](#cache-warm-up-for-a-new-helium) |
 | `warm-helium-shard.yml` | Called by `warm-helium-cache.yml`: one shard's compiles, and the job that attests and publishes its manifest |
 | `cache-check.yml` | Starts and stops the remote cache as a build part would, without compiling: whether a slot's manifest (and a warm-up's) verifies and loads |
-| `thinlto-check.yml` | Called by `build.yml` after some builds: links the browser (`zelium`) again without the ThinLTO cache and compares the bytes: [below](#thinlto-cache) |
+| `thinlto-check.yml` | Called by `build-parts.yml` after packaging: links the browser (`zelium`) again without the ThinLTO cache and compares the bytes: [below](#thinlto-cache) |
 | `bump.yml` | Moves `zelium` to the newest commit of a branch, keeps `revision.txt` on an unreleased version, opens a PR (or pushes) |
 | `flake.yml` | Points the [Nix flake](#nix-and-nixos) at a release of `main` (`nix/sources.json`), once its tarballs' provenance checks out; called by `build.yml` and `repackage.yml` after a release |
 
@@ -144,7 +145,42 @@ the architectures are inputs of `build.yml`:
 - `do-release`: publish a GitHub release when every architecture built, in `parts` mode on
   `ubuntu-latest`, `ubuntu-24.04` or `ubuntu-22.04` (the only builds whose packages are attested).
   The tag is the version, so run `bump.yml` (it moves `revision.txt` past a released version)
-  before building again.
+  before building again. Nothing is released unless the [smoke test](#smoke-test) of the same
+  run passed. The release job makes the tag itself, then the release on it: see
+  [Tags and main's workflows](#tags-and-mains-workflows).
+
+### Smoke test
+
+`smoke.yml` (`.github/scripts/smoke-packages.sh`, `.github/scripts/smoke.py`) runs in every
+chained `build.yml` and `repackage.yml` run once the packages are there, on `ubuntu-24.04`
+(`ubuntu-24.04-arm` for arm64), with no secret and no write permission, in about 3 minutes:
+
+1. the `.deb` installed with apt, with its AppArmor profile, so the sandbox works under Ubuntu's
+   restriction of unprivileged user namespaces; then, with that restriction lifted, the tarball
+   unpacked and the AppImage;
+2. each package's files: the binary, `zelium`, the wrapper, `zelium.desktop` (Name, Icon), the
+   paks, `icudtl.dat`, the V8 snapshot, a locale and the icons at every size;
+3. each one started headless with a new profile: `--version` names the version, the DevTools
+   endpoint answers, `chrome://version` shows Zelium, Helium's version and Chromium's,
+   `chrome://sandbox` says it is sandboxed, a page from a local server runs its script, a
+   screenshot is taken, the browser lives 30 seconds without a crash or a crash dump, and
+   `Browser.close` ends it with status 0.
+
+A failure to start, connect or load the page is tried once more with a new profile; a crash, a
+hang or a wrong version is not. The release job needs it to pass. To test the packages of an
+earlier run: `gh workflow run smoke.yml --ref main -f run-id=<run> -f arch=x86_64`.
+
+### Tags and main's workflows
+
+GitHub refuses `GITHUB_TOKEN` a new ref (HTTP 403, "Resource not accessible by integration") on a
+commit whose `.github/workflows` differ from main's, unless a branch or another ref that isn't a
+tag points at that commit already. A build runs for an hour or more and main can change
+meanwhile, so the `anchor` job of a releasing run points `refs/zelium-builds/<run id>` at the
+commit in its first minute, while it is main's newest; the release job tags the commit
+(`POST git/refs`), creates the release on that tag and deletes the ref
+(`.github/scripts/release-anchor.sh`). If the ref could not be made and the workflows changed,
+the release job fails and prints the command that makes the tag with a token that may change
+workflows; run it and re-run the job.
 
 ### Packaging a finished build again
 
@@ -334,13 +370,18 @@ cold. Only x86_64 builds use it: they are the ones the check below covers.
 Chromium warns that the cache can make a build non-deterministic (`thin_lto_enable_cache` in
 `build/config/compiler/BUILD.gn`, crbug.com/1486045, a restricted bug). So `thinlto-check.yml`
 measures it: after a build that linked with a restored cache and that `thinlto_plan` picks,
-beside the release, which does not wait for it, it takes the build's tree, links the browser again
+before signing or publishing that cache, it takes the build's tree, links the browser again
 with an empty cache, and compares the binary and every entry the cold link wrote with the one of
 the same key that the build's link used. It runs on every such build until three checks in a row
 passed, then once a week (`thinlto-check` in `build.yml`: `auto`, `always`, `never`). When
 anything differs, or the check cannot finish, it fails and replaces `<slot>.thinlto` with a reset
 marker: the next builds link cold, a build that restored the cache before the reset does not
 publish, and the next three builds that restore one are checked again.
+
+Releases always link from scratch while retaining verified compile hits. Only a fresh link or
+a successful comparison can seed the next link cache. Unchecked incremental builds can reuse
+the last verified cache but cannot replace it. Repackaging for release requires proof of a
+fresh link in the original run.
 
 `repro: true` in `build.yml` builds the pinned zelium from nothing, with the same GN args as any
 build, but in a read-only slot of its own (`<slot>-repro`) that holds no manifest, warm-up or

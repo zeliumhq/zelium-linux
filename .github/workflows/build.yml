@@ -90,28 +90,10 @@ jobs:
       zelium-ref: ${{ inputs.zelium-ref }}
       pgo: ${{ inputs.pgo }}
       use-cache: ${{ inputs.use-cache }}
-      # Only x86_64 links with the ThinLTO cache; a build of both architectures checks neither, as
-      # the parts job's outputs are those of whichever finished last.
-      thinlto-check: ${{ inputs.arch == 'x86_64' && inputs.thinlto-check || 'never' }}
+      thinlto-check: ${{ inputs.thinlto-check }}
+      # Releases keep the verified compile cache but never reuse a previous link.
+      cold-link: ${{ inputs.do-release || inputs.repro }}
       repro: ${{ inputs.repro }}
-
-  # After the build, beside the release, which does not wait for it: see thinlto-check.yml.
-  thinlto_check:
-    name: ThinLTO cache
-    needs: parts
-    if: >-
-      ${{ !cancelled() && inputs.arch == 'x86_64' && needs.parts.result == 'success'
-      && needs.parts.outputs.thinlto-check == 'true' }}
-    uses: ./.github/workflows/thinlto-check.yml
-    secrets: inherit
-    permissions:
-      contents: read
-      actions: write
-    with:
-      arch: x86_64
-      runs-on: ${{ inputs.runner || vars.ZELIUM_RUNNER || 'ubuntu-latest' }}
-      slot: ${{ format('linux-x86_64-official{0}', !inputs.pgo && '-nopgo' || '') }}
-      proxy-sha256: ${{ needs.parts.outputs.proxy-sha256 }}
 
   single:
     name: Build ${{ matrix.arch }} (one job)
@@ -134,14 +116,52 @@ jobs:
       pgo: ${{ inputs.pgo }}
       use-cache: ${{ inputs.use-cache }}
 
+  # The packages start and work on a GitHub-hosted runner (smoke.yml): the .deb installed, the
+  # tarball and the AppImage, each headless with its sandbox. Nothing is released without it.
+  smoke:
+    name: Smoke test
+    needs: parts
+    if: ${{ !cancelled() && needs.parts.result == 'success' }}
+    strategy:
+      matrix:
+        arch: ${{ fromJSON(inputs.arch == 'both' && '["x86_64","arm64"]' || format('["{0}"]', inputs.arch)) }}
+      fail-fast: false
+    uses: ./.github/workflows/smoke.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      arch: ${{ matrix.arch }}
+
+  # At the start, while this commit is main's newest: a ref on it that lets the release job tag
+  # it with the run's token even after main's workflows changed (.github/scripts/release-anchor.sh).
+  anchor:
+    name: Hold the commit for the release
+    if: github.ref == 'refs/heads/main' && inputs.do-release && inputs.zelium-ref == '' && !inputs.repro
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read  # the age of earlier runs, whose refs it deletes
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Point refs/zelium-builds/${{ github.run_id }} at this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash ./.github/scripts/release-anchor.sh create
+
   # Only from chained builds: their packages carry build-parts.yml's provenance, which release.sh
-  # requires (GitHub-hosted, this ref and commit); a single-job build's carry none.
+  # requires (GitHub-hosted, this ref and commit); a single-job build's carry none. Only once the
+  # smoke test of every architecture passed.
   release:
     name: Create release
-    needs: [parts, single]
+    needs: [parts, single, smoke]
     if: >-
-      ${{ !cancelled() && inputs.do-release && inputs.zelium-ref == '' && !inputs.repro
-      && needs.parts.result == 'success' }}
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.do-release && inputs.zelium-ref == '' && !inputs.repro
+      && needs.parts.result == 'success' && needs.smoke.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

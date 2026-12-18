@@ -109,7 +109,11 @@ def real_dir(path):
 def salt(out_dir):
     out_dir = Path(out_dir)
     src_dir = out_dir.parent.parent
-    digest = hashlib.sha256(b'zelium-thinlto-salt-1\0')
+    key = os.environ.get('HELIUM_KEY', '')
+    if not re.fullmatch(r'[0-9]{1,4}(?:\.[0-9]{1,4}){3}-[0-9a-f]{12}', key):
+        raise Refused('missing or invalid Helium version and revision')
+    digest = hashlib.sha256(b'zelium-thinlto-salt-2\0')
+    digest.update(key.encode() + b'\0')
     digest.update(
         read_regular(src_dir / 'third_party/llvm-build/Release+Asserts/cr_build_revision', 4096))
     digest.update(b'\0')
@@ -376,10 +380,9 @@ def restore(archive, slot, out_dir):
                   f'{meta["salt"][:12]}, this tree {current[:12]})')
             output(status='stale', restored=0)
             return
-        cache_dir.mkdir(exist_ok=True)
-        names = sorted(os.listdir(staging))
-        for name in names:
-            os.replace(staging / name, cache_dir / name)
+        # No partial restore can leave foreign objects behind for a fresh link.
+        names = os.listdir(staging)
+        os.replace(staging, cache_dir)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     print(f'Restored {len(names)} ThinLTO cache entries ({meta["bytes"]} bytes) into {cache_dir}')
@@ -441,7 +444,7 @@ def compare(warm_dir, cold_dir):
     for name in differ[:50]:
         print(f'DIFFERS: {name}')
     output(identical=same, differ=len(differ), missing=len(missing))
-    return 1 if differ else 0
+    return 1 if differ or missing or not cold else 0
 
 
 def filecmp_regular(left, right):

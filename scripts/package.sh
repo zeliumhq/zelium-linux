@@ -6,6 +6,14 @@
 #   zelium-bin_<version>-1_<arch>.deb      with MAKE_DEB=1
 # Extra arguments go to appimagetool. Adapted from helium-linux's scripts/package.sh.
 #
+# Packaging the same build twice gives the same bytes, signatures aside (a GPG signature holds the
+# time it was made): every file and folder gets the time SOURCE_DATE_EPOCH (docker-package.sh sets
+# it to the commit's; in the AppImage mksquashfs sets it), the tarball lists them in name order
+# with root as their owner, xz runs a fixed number of threads, the symbols zip is written in name
+# order, and dpkg-deb, which the .deb's debbuild runs, takes SOURCE_DATE_EPOCH itself. The
+# AppImage's runtime is type2-runtime's continuous release of when the packaging image was built
+# (docker/package.Dockerfile), so a new image can change the AppImage's first megabyte.
+#
 # The browser's binary is `zelium`, with zelium's desktop file, app id and profile directory built
 # in (zelium's docs/product-name.md). A zelium from before that rename (2026-12-18) builds Helium's
 # `helium`, for which the wrappers set those (package/README.md).
@@ -44,6 +52,12 @@ _release_name="$_app_name-$_version-$_arch"
 _update_info="gh-releases-zsync|zeliumhq|zelium-linux|latest|$_app_name-*-$_arch.AppImage.zsync"
 _tarball_name="${_release_name}_linux"
 _tarball_dir="$_release_dir/$_tarball_name"
+
+_epoch="${SOURCE_DATE_EPOCH:?the time of every packaged file; docker-package.sh sets it}"
+# Sets the time of every file and folder under the paths to _epoch, links themselves included.
+_stamp() {
+    find "$@" -exec touch -h -d "@${_epoch}" {} +
+}
 
 _signing=false
 if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
@@ -132,12 +146,30 @@ if [ "$_binary" != zelium ]; then
     (cd "$_tarball_dir" && ln -sf zelium-wrapper zelium)
 fi
 
+# The unstripped ELF files from the build, in name order, each with the time _epoch, the way zip
+# -D -X would store them if it could be told a time.
 _syms_zip="$_release_dir/${_release_name}_symbols.zip"
 rm -f "$_syms_zip"
 find "$_tarball_dir" -type f -exec file {} + \
     | awk -F: '/ELF/ {print $1}' \
     | sed "s|^$_tarball_dir/||" \
-    | (cd "$_out_dir" && zip -q "$_syms_zip" -@)
+    | LC_ALL=C sort \
+    | python3 -c '
+import os, sys, time, zipfile
+out_dir, zip_path, epoch = sys.argv[1], sys.argv[2], int(sys.argv[3])
+date_time = time.gmtime(max(epoch, 315532800))[:6]  # a zip holds no time before 1980
+with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+    for name in sys.stdin.read().splitlines():
+        info = zipfile.ZipInfo(name, date_time)
+        info.compress_type = zipfile.ZIP_DEFLATED
+        stat = os.stat(os.path.join(out_dir, name))
+        info.external_attr = (stat.st_mode & 0xFFFF) << 16
+        info.file_size = stat.st_size  # so that a file over 2 GiB gets zip64 headers
+        info.create_system = 3
+        with open(os.path.join(out_dir, name), "rb") as src, archive.open(info, "w") as dst:
+            while chunk := src.read(1 << 20):
+                dst.write(chunk)
+' "$_out_dir" "$_syms_zip" "$_epoch"
 
 if command -v eu-strip >/dev/null 2>&1; then
     _strip_cmd=(eu-strip)
@@ -149,14 +181,19 @@ find "$_tarball_dir" -type f -exec file {} + \
     | awk -F: '/ELF/ {print $1}' \
     | xargs "${_strip_cmd[@]}"
 
+_stamp "$_tarball_dir"
 _size="$(du -sk "$_tarball_dir" | cut -f1)"
 
 pushd "$_release_dir"
 
+# pax format without the access and change times, and with headers that don't name tar's process;
+# 4 threads whatever the machine has, as the way xz splits its input depends on the threads.
 TAR_PATH="$_release_dir/$_tarball_name.tar.xz"
-tar cf - "$_tarball_name" \
+tar --sort=name --mtime="@${_epoch}" --owner=0 --group=0 --numeric-owner --format=posix \
+    --pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime \
+    -cf - "$_tarball_name" \
     | pv -s"${_size}k" \
-    | xz -T0 -e9 > "$TAR_PATH" &
+    | xz -T4 -e9 > "$TAR_PATH" &
 _tar_pid=$!
 
 # create AppImage
@@ -181,6 +218,7 @@ for icon in "$_app_dir/opt/zelium"/product_logo_*.png; do
     cp "$icon" "$_app_dir/usr/share/icons/hicolor/${size}x${size}/apps/zelium.png"
 done
 cp "$_app_dir/opt/zelium/product_logo_256.png" "$_app_dir/zelium.png"
+ln -sfn zelium.png "$_app_dir/.DirIcon"
 
 export APPIMAGETOOL_APP_NAME="Zelium"
 export VERSION="$_version"
@@ -204,12 +242,22 @@ if [ -f "$_runtime" ]; then
     _appimage_args+=(--runtime-file "$_runtime")
 fi
 
-appimagetool \
+# appimagetool writes zelium.desktop again (and so the AppDir) just before mksquashfs, so the files
+# get their time from mksquashfs (-all-time). Without SOURCE_DATE_EPOCH, which mksquashfs refuses
+# next to that and to the creation time appimagetool gives it (-mkfs-time 0).
+env -u SOURCE_DATE_EPOCH appimagetool \
     -u "$_update_info" \
+    --mksquashfs-opt -all-time --mksquashfs-opt "$_epoch" \
     "${_appimage_args[@]}" \
     "$@" \
     "$_app_dir" \
     "$_release_name.AppImage"
+
+# The .zsync names the AppImage's time: appimagetool's, made from the file it just wrote, again
+# from the file with the time _epoch.
+touch -d "@${_epoch}" "$_release_name.AppImage"
+rm -f "$_release_name.AppImage.zsync"
+zsyncmake -u "$_release_name.AppImage" -o "$_release_name.AppImage.zsync" "$_release_name.AppImage"
 
 wait "$_tar_pid"
 popd

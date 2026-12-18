@@ -128,6 +128,10 @@ else
             reasons+=("the prepare job's log doesn't say it ran build-parts.yml of main at ${head_sha:0:12}")
         fi
         inputs_block="$(sed -n '/^##\[group\] *Inputs$/,/^##\[endgroup\]$/p' "$tmp/header.txt")"
+        if ! grep -qx '  cold-link: true' <<< "$inputs_block" ||
+                ! grep -qx '  repro: false' <<< "$inputs_block"; then
+            reasons+=("only a non-repro build with a fresh link can be repackaged for release")
+        fi
         if grep -qE '^  zelium-ref: ?$' <<< "$inputs_block"; then
             zelium_ref=''
         elif grep -qE '^  zelium-ref: ' <<< "$inputs_block"; then

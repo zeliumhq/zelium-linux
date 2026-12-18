@@ -427,6 +427,8 @@ pull_warm_manifests() {
     else
         _warm_note="none for Helium ${WARM_KEY}"
     fi
+    # In the log too, where the update playbook (zelium docs/ci/helium-update.md) looks for it.
+    echo "Warm-up manifests: ${_warm_note}"
 }
 
 __pull_thinlto() {
