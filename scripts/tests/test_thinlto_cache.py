@@ -227,26 +227,42 @@ class ThinLTOCacheTest(unittest.TestCase):
         self.assertEqual(thinlto_cache.compare(warm, cold), 1)
 
     def test_aside_and_verdict(self):
-        out = self.tree(self.tmp / 'v')
-        self.cache(out, [entry(1), entry(2)])
-        (out / 'helium').write_bytes(b'ELF linked with the cache')
-        check = self.tmp / 'check'
-        thinlto_cache.aside(out, check)
-        self.assertFalse((out / 'thinlto-cache').exists())
-        self.assertFalse((out / 'helium').exists())
-        # The container links again into an empty cache.
-        self.cache(out, [entry(1), entry(2)])
-        (out / 'helium').write_bytes(b'ELF linked with the cache')
-        result = self.tmp / 'out.txt'
-        os.environ['GITHUB_OUTPUT'] = str(result)
-        self.addCleanup(os.environ.pop, 'GITHUB_OUTPUT', None)
-        thinlto_cache.verdict(check, out)
-        self.assertIn('result=identical', result.read_text())
-        (out / 'helium').write_bytes(b'ELF linked without the cache')
-        thinlto_cache.verdict(check, out)
-        self.assertIn('result=differ', result.read_text().splitlines()[-2:][0])
-        with self.assertRaises(FileExistsError):
-            thinlto_cache.aside(out, check)
+        # The browser is zelium since zelium's rename, helium in a tree of an older zelium.
+        for name in ('zelium', 'helium'):
+            with self.subTest(name=name):
+                out = self.tree(self.tmp / f'v-{name}')
+                self.cache(out, [entry(1), entry(2)])
+                (out / name).write_bytes(b'ELF linked with the cache')
+                check = self.tmp / f'check-{name}'
+                thinlto_cache.aside(out, check)
+                self.assertFalse((out / 'thinlto-cache').exists())
+                self.assertFalse((out / name).exists())
+                # The container links again into an empty cache.
+                self.cache(out, [entry(1), entry(2)])
+                (out / name).write_bytes(b'ELF linked with the cache')
+                result = self.tmp / f'out-{name}.txt'
+                os.environ['GITHUB_OUTPUT'] = str(result)
+                self.addCleanup(os.environ.pop, 'GITHUB_OUTPUT', None)
+                thinlto_cache.verdict(check, out)
+                self.assertIn('result=identical', result.read_text())
+                (out / name).write_bytes(b'ELF linked without the cache')
+                thinlto_cache.verdict(check, out)
+                self.assertIn('result=differ', result.read_text().splitlines()[-2:][0])
+                with self.assertRaises(FileExistsError):
+                    thinlto_cache.aside(out, check)
+
+    def test_aside_refuses_a_tree_without_the_browser(self):
+        out = self.tree(self.tmp / 'none')
+        self.cache(out, [entry(1)])
+        with self.assertRaises(thinlto_cache.Refused):
+            thinlto_cache.aside(out, self.tmp / 'check-none')
+
+    def test_salt_of_zelium(self):
+        ninja = self.out / 'obj' / 'chrome' / 'chrome_initial.ninja'
+        helium = thinlto_cache.salt(self.out)
+        ninja.write_text(ninja.read_text().replace('build ./helium: link', 'build ./zelium: link'))
+        # The target's name is part of the salt: a zelium tree doesn't take helium's archive.
+        self.assertNotEqual(thinlto_cache.salt(self.out), helium)
 
     def test_pack_refuses_an_archive_over_the_cap(self):
         self.cache(self.out, [entry(1), entry(2)])

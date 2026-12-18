@@ -523,6 +523,17 @@ siso_cache_flags() {
     echo "siso cache flags: ${_siso_flags[*]}"
 }
 
+# The browser's binary in out/Default: `zelium` since zelium's branding patch of 2026-12-18 (and
+# its crash handler zelium_crashpad_handler); Helium's `helium` in a tree of an older zelium or of
+# Helium alone (the warm-up's fallback).
+browser_binary() {
+    if grep -qs '_chrome_output_name = "zelium"' "${_src_dir}/chrome/BUILD.gn"; then
+        echo zelium
+    else
+        echo helium
+    fi
+}
+
 build() {
     cd "${_src_dir}" || return
     siso_cache_flags || return

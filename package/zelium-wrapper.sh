@@ -17,12 +17,21 @@ HERE="$(dirname "$CHROME_WRAPPER")"
 export CHROME_WRAPPER
 export LD_LIBRARY_PATH="$HERE:$HERE/lib:$HERE/lib.target${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
-# The binary is still Helium's: by default it would name its windows after helium.desktop and
-# share ~/.config/net.imput.helium with an installed Helium, so that starting zelium while Helium
-# runs would open a Helium window. HELIUM_DESKTOP gives the windows zelium's app id (WM_CLASS
-# zelium) and makes the browser look for zelium.desktop; HELIUM_CONFIG_HOME moves the profile to
+# A package of a zelium from before its rename (2026-12-18) has Helium's binary, with Helium's
+# defaults: it would name its windows after helium.desktop and share ~/.config/net.imput.helium
+# with an installed Helium. HELIUM_DESKTOP gives the windows zelium's app id (WM_CLASS zelium) and
+# makes the browser look for zelium.desktop; HELIUM_CONFIG_HOME moves the profile to
 # ~/.config/zelium/net.imput.helium. ZELIUM_CONFIG_HOME puts it elsewhere.
-export HELIUM_DESKTOP=zelium.desktop
-export HELIUM_CONFIG_HOME="${ZELIUM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/zelium}"
+if [ -f "$HERE/helium" ]; then
+    export HELIUM_DESKTOP=zelium.desktop
+    export HELIUM_CONFIG_HOME="${ZELIUM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/zelium}"
+    exec "$HERE/helium" "$@"
+fi
 
-exec "$HERE/helium" "$@"
+# The zelium binary has those defaults of its own: zelium.desktop, and the profile in
+# ~/.config/zelium ($ZELIUM_CONFIG_HOME/zelium). A profile where the packages kept it before
+# moves there first; while an older zelium still runs on it, this one starts on it too.
+. "$HERE/zelium-profile-move"
+zelium_move_profile || set -- --user-data-dir="$_zelium_old" "$@"
+
+exec "$HERE/zelium" "$@"

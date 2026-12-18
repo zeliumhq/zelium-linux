@@ -6,9 +6,9 @@
 #   zelium-bin_<version>-1_<arch>.deb      with MAKE_DEB=1
 # Extra arguments go to appimagetool. Adapted from helium-linux's scripts/package.sh.
 #
-# The browser's binary is still `helium` (zelium's branding.patch leaves the binary, the icon and
-# the profile directory as Helium has them); the wrappers set the window's app id, the desktop
-# file it looks for and the profile's location so that zelium stays apart from an installed Helium.
+# The browser's binary is `zelium`, with zelium's desktop file, app id and profile directory built
+# in (zelium's docs/product-name.md). A zelium from before that rename (2026-12-18) builds Helium's
+# `helium`, for which the wrappers set those (package/README.md).
 set -euo pipefail
 
 _current_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
@@ -19,7 +19,11 @@ _release_dir="$_build_dir/release"
 _app_dir="$_release_dir/Zelium.AppDir"
 
 _app_name="zelium"
-_binary="helium"
+if [ -e "$_out_dir/zelium" ]; then
+    _binary="zelium"
+else
+    _binary="helium"
+fi
 
 # Data out of the build container, not code (see scripts/release-env.sh).
 # shellcheck source=scripts/release-env.sh
@@ -46,7 +50,8 @@ if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
     _signing=true
 fi
 
-_runtime_files=()
+# The binary and its crash handler, then the list.
+_runtime_files=("$_binary" "${_binary}_crashpad_handler")
 while read -r file; do
     case "$file" in
         ''|'#'*) continue ;;
@@ -115,11 +120,17 @@ for icon in "${_icons[@]}"; do
 done
 
 cp "$_root_dir/package/zelium.desktop" "$_tarball_dir/"
-cp "$_root_dir/package/apparmor.cfg" "$_tarball_dir/"
+sed "s|/opt/zelium/zelium\"|/opt/zelium/${_binary}\"|" "$_root_dir/package/apparmor.cfg" \
+    > "$_tarball_dir/apparmor.cfg"
 cp "$_root_dir/package/zelium-wrapper.sh" "$_tarball_dir/zelium-wrapper"
 chmod 755 "$_tarball_dir/zelium-wrapper"
+cp "$_root_dir/package/zelium-profile-move.sh" "$_tarball_dir/zelium-profile-move"
 
-(cd "$_tarball_dir" && ln -sf "$_binary" chrome && ln -sf zelium-wrapper zelium)
+# `zelium` is the binary; a package of Helium's binary has `zelium` as a link to the wrapper.
+(cd "$_tarball_dir" && ln -sf "$_binary" chrome)
+if [ "$_binary" != zelium ]; then
+    (cd "$_tarball_dir" && ln -sf zelium-wrapper zelium)
+fi
 
 _syms_zip="$_release_dir/${_release_name}_symbols.zip"
 rm -f "$_syms_zip"

@@ -217,8 +217,12 @@ stdenv.mkDerivation (finalAttrs: {
     mkdir -p $out/opt/zelium $out/bin
     cp -a . $out/opt/zelium/
 
-    # The tarball's launchers: $out/bin/zelium does what they do.
-    rm $out/opt/zelium/zelium $out/opt/zelium/zelium-wrapper
+    # The tarball's launchers: $out/bin/zelium does what they do. A release from before zelium's
+    # rename (2026-12-18) has Helium's binary, helium, and zelium as a link to the wrapper.
+    rm $out/opt/zelium/zelium-wrapper
+    if [ -f $out/opt/zelium/helium ]; then
+      rm $out/opt/zelium/zelium
+    fi
     # The Qt 5 shim would need Qt 5, which Plasma 6 left behind; the Qt 6 one needs plasmaSupport.
     rm -f $out/opt/zelium/libqt5_shim.so
     ${lib.optionalString (!plasmaSupport) "rm -f $out/opt/zelium/libqt6_shim.so"}
@@ -255,15 +259,23 @@ stdenv.mkDerivation (finalAttrs: {
   '';
 
   # As package/zelium-wrapper.sh: zelium's desktop entry, window class and profile directory, so
-  # that it runs next to an installed Helium (package/README.md). CHROME_WRAPPER is the command's
-  # name, as for nixpkgs' Chromium: the web apps' desktop entries and Startup boost's autostart
-  # entry run it, and a store path would be gone after an update.
+  # that it runs next to an installed Helium (package/README.md); the zelium binary has them built
+  # in, Helium's binary in an older release gets them from HELIUM_DESKTOP and HELIUM_CONFIG_HOME.
+  # A profile where the packages kept it before zelium's rename moves to the zelium binary's
+  # (package/zelium-profile-move.sh). CHROME_WRAPPER is the command's name, as for nixpkgs'
+  # Chromium: the web apps' desktop entries and Startup boost's autostart entry run it, and a store
+  # path would be gone after an update.
   wrapperArgs = [
-    "--set"
-    "HELIUM_DESKTOP"
-    "zelium.desktop"
     "--run"
-    ''export HELIUM_CONFIG_HOME="''${ZELIUM_CONFIG_HOME:-''${XDG_CONFIG_HOME:-$HOME/.config}/zelium}"''
+    ''
+      if [ -f ${placeholder "out"}/opt/zelium/helium ]; then
+        export HELIUM_DESKTOP=zelium.desktop
+        export HELIUM_CONFIG_HOME="''${ZELIUM_CONFIG_HOME:-''${XDG_CONFIG_HOME:-$HOME/.config}/zelium}"
+      elif [ -f ${placeholder "out"}/opt/zelium/zelium-profile-move ]; then
+        . ${placeholder "out"}/opt/zelium/zelium-profile-move
+        zelium_move_profile || set -- --user-data-dir="$_zelium_old" "$@"
+      fi
+    ''
     "--set"
     "CHROME_WRAPPER"
     "zelium"
@@ -297,7 +309,11 @@ stdenv.mkDerivation (finalAttrs: {
   ];
 
   postFixup = ''
-    makeShellWrapper $out/opt/zelium/helium $out/bin/zelium \
+    binary=zelium
+    if [ -f $out/opt/zelium/helium ]; then
+      binary=helium
+    fi
+    makeShellWrapper $out/opt/zelium/$binary $out/bin/zelium \
       "''${gappsWrapperArgs[@]}" "''${wrapperArgs[@]}"
   '';
 

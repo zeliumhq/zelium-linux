@@ -13,8 +13,9 @@ that the build wrote: it reads regular files only, by names it checks, and never
 
   salt OUT_DIR                     the digest of the link configuration, which LLVM's key does not
                                    cover in full ("FIXME: Hash more of Options"): clang's revision,
-                                   the link rule, and the ldflags and libs of the helium and
-                                   chromedriver links. An archive of another salt is not unpacked.
+                                   the link rule, and the ldflags and libs of the browser's
+                                   (zelium, or helium before zelium's rename) and chromedriver's
+                                   links. An archive of another salt is not unpacked.
   restore ARCHIVE SLOT OUT_DIR     unpacks a verified archive of SLOT into OUT_DIR/thinlto-cache
                                    when its salt is the tree's
   mark OUT_DIR STATE               before a compile: sets every entry's access and modification
@@ -25,8 +26,8 @@ that the build wrote: it reads regular files only, by names it checks, and never
   pack OUT_DIR STATE ARCHIVE SLOT  archives the entries that this job's links read or wrote
   check ARCHIVE SLOT               checks an archive's format and slot (the job that attests it)
   aside OUT_DIR CHECK_DIR          the check (build-parts.yml's thinlto_check): moves the cache
-                                   and the helium that the build linked with it to CHECK_DIR
-  verdict CHECK_DIR OUT_DIR        once the container linked helium again with an empty cache:
+                                   and the browser that the build linked with it to CHECK_DIR
+  verdict CHECK_DIR OUT_DIR        once the container linked the browser again with an empty cache:
                                    compares the two binaries, and every entry the cold link wrote
                                    with the one of the same key that the build's link used; any
                                    difference means the cache changed the output
@@ -62,7 +63,9 @@ MAX_ARCHIVE = 8 << 30
 MAX_ENTRY = 4 << 30
 MAX_TOTAL = 64 << 30
 MAX_ENTRIES = 400000
-LINK_EDGE = re.compile(rb'^build \./((?:helium|chromedriver)(?:\.unstripped)?): link ', re.M)
+LINK_EDGE = re.compile(rb'^build \./((?:zelium|helium|chromedriver)(?:\.unstripped)?): link ', re.M)
+# The browser's binary: zelium since zelium's branding patch of 2026-12-18, Helium's name before.
+BROWSERS = ('zelium', 'helium')
 LINK_VARS = re.compile(rb'^  (ldflags|libs) = (.*)$')
 SLOT = re.compile(r'[A-Za-z0-9_.-]{1,64}')
 
@@ -139,8 +142,8 @@ def salt(out_dir):
                     if match:
                         values[match.group(1)] = match.group(2)
                 edges[target] = values
-    if not any(target.startswith('helium') for target in edges):
-        raise Refused('no link edge for helium in out/Default/obj')
+    if not any(target.startswith(BROWSERS) for target in edges):
+        raise Refused('no link edge for the browser (zelium or helium) in out/Default/obj')
     for target in sorted(edges):
         digest.update(target.encode() + b'\0')
         for key in (b'ldflags', b'libs'):
@@ -383,28 +386,38 @@ def restore(archive, slot, out_dir):
     output(status='restored', restored=len(names))
 
 
+def browser_name(directory):
+    """The browser binary's name in directory: the first of BROWSERS there, else the first"""
+    for name in BROWSERS:
+        if os.path.lexists(directory / name):
+            return name
+    return BROWSERS[0]
+
+
 def aside(out_dir, check_dir):
     out_dir, check_dir = Path(out_dir), Path(check_dir)
     cache_dir = out_dir / CACHE_DIR
-    binary = out_dir / 'helium'
+    name = browser_name(out_dir)
+    binary = out_dir / name
     if not real_dir(cache_dir):
         raise Refused(f'{cache_dir} is not a directory')
-    if not stat.S_ISREG(os.lstat(binary).st_mode):
+    if not os.path.lexists(binary) or not stat.S_ISREG(os.lstat(binary).st_mode):
         raise Refused(f'{binary} is not a regular file')
     check_dir.mkdir()
     cache_dir.rename(check_dir / 'warm')
-    binary.rename(check_dir / 'helium')
-    print(f'Set aside {len(cache_entries(check_dir / "warm"))} entries and helium in {check_dir}')
+    binary.rename(check_dir / name)
+    print(f'Set aside {len(cache_entries(check_dir / "warm"))} entries and {name} in {check_dir}')
 
 
 def verdict(check_dir, out_dir):
     check_dir, out_dir = Path(check_dir), Path(out_dir)
     differ = compare(check_dir / 'warm', out_dir / CACHE_DIR)
-    binary = out_dir / 'helium'
-    if not stat.S_ISREG(os.lstat(binary).st_mode):
+    name = browser_name(check_dir)
+    binary = out_dir / name
+    if not os.path.lexists(binary) or not stat.S_ISREG(os.lstat(binary).st_mode):
         raise Refused(f'{binary} is not a regular file')
-    same_binary = filecmp_regular(check_dir / 'helium', binary)
-    print('helium: ' + ('identical' if same_binary else 'DIFFERS') + ' with and without the cache')
+    same_binary = filecmp_regular(check_dir / name, binary)
+    print(f'{name}: ' + ('identical' if same_binary else 'DIFFERS') + ' with and without the cache')
     result = 'identical' if same_binary and not differ else 'differ'
     output(result=result, binary='identical' if same_binary else 'differ')
     return 0

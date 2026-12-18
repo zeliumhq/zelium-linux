@@ -46,8 +46,13 @@ sed -e "s/@PACKAGE_VERSION@/${ZELIUM_PACKAGE_VERSION}/" \
     -e "s/@ZELIUM_VERSION@/${ZELIUM_VERSION}/" \
     "$_current_dir/$_spec_name" > "$_debbuild_dir/SPECS/$_spec_name"
 
-# sanity check for shared libs
-tar -xOf "$_tarball" --strip-components=1 --wildcards '*/helium' > "$_tmpbin"
+# sanity check for shared libs, on the browser's binary: zelium, or Helium's helium from a zelium
+# before its rename (whose tarball has zelium as a link to the wrapper)
+_binary=zelium
+if tar -tf "$_tarball" --wildcards '*/helium' > /dev/null 2>&1; then
+    _binary=helium
+fi
+tar -xOf "$_tarball" --strip-components=1 --wildcards "*/$_binary" > "$_tmpbin"
 _missing="$(ldd "$_tmpbin" 2>&1 | grep 'not found' || true)"
 
 if [ -n "$_missing" ]; then

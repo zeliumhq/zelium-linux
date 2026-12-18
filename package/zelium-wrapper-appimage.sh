@@ -12,9 +12,16 @@ export LD_LIBRARY_PATH="${HERE}/usr/lib:$LD_LIBRARY_PATH"
 export CHROME_WRAPPER="${APPIMAGE:-$THIS}"
 export CHROME_VERSION_EXTRA=appimage
 
-# The binary is still Helium's; see opt/zelium/zelium-wrapper for why these are set.
-export HELIUM_DESKTOP=zelium.desktop
-export HELIUM_CONFIG_HOME="${ZELIUM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/zelium}"
+# An AppImage of a zelium from before its rename (2026-12-18) has Helium's binary; see
+# opt/zelium/zelium-wrapper for why these are set for it, and for the profile's move, which waits
+# for the end, after AppArmor's re-exec.
+if [ -f "${HERE}/opt/zelium/helium" ]; then
+    export HELIUM_DESKTOP=zelium.desktop
+    export HELIUM_CONFIG_HOME="${ZELIUM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/zelium}"
+    _binary=helium
+else
+    _binary=zelium
+fi
 
 AA_PROFILE_PATH=/etc/apparmor.d/zelium-appimage
 AA_SYSFS_USERNS_PATH=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
@@ -87,4 +94,9 @@ if needs_apparmor_bootstrap && has_apparmor_prereqs; then
         APPARMOR_BOOTSTRAPPED=1 exec "$APPIMAGE" "$@"
 fi
 
-exec "${HERE}"/opt/zelium/helium "$@"
+if [ "$_binary" = zelium ]; then
+    . "${HERE}/opt/zelium/zelium-profile-move"
+    zelium_move_profile || set -- --user-data-dir="$_zelium_old" "$@"
+fi
+
+exec "${HERE}/opt/zelium/${_binary}" "$@"

@@ -1,10 +1,10 @@
-# What scripts/package.sh takes from out/Default, besides locales/*.pak: one file or directory a
-# line. Helium's list without xdg-mime and xdg-settings, which Chromium 159 no longer builds
-# (third_party/xdg-utils is gone and Chrome runs the system's; the .deb recommends xdg-utils).
-helium
+# What scripts/package.sh takes from out/Default, besides locales/*.pak and the browser's binary
+# and crash handler (zelium and zelium_crashpad_handler, or Helium's helium and
+# helium_crashpad_handler from a zelium before its rename): one file or directory a line. Helium's
+# list without xdg-mime and xdg-settings, which Chromium 159 no longer builds (third_party/xdg-utils
+# is gone and Chrome runs the system's; the .deb recommends xdg-utils).
 chrome_100_percent.pak
 chrome_200_percent.pak
-helium_crashpad_handler
 chromedriver
 hyphen-data
 icudtl.dat

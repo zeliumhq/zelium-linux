@@ -51,7 +51,8 @@ Options, with `.override { ... }` on the package:
 `NIXOS_OZONE_WL=1` starts it on Wayland, as it does nixpkgs' Chromium. It runs as the other
 packages do ([package/README.md](package/README.md)): `zelium.desktop`, window class `zelium`, the
 icon in every size, the profile in `~/.config/zelium` (`ZELIUM_CONFIG_HOME` moves it), next to an
-installed Helium. The libraries it loads while it runs (GL, Vulkan, VA-API, PipeWire, GTK,
+installed Helium; a profile in `~/.config/zelium/net.imput.helium`, where releases before 2026-12-18
+kept it, moves there on the first start. The libraries it loads while it runs (GL, Vulkan, VA-API, PipeWire, GTK,
 libsecret, Kerberos) are in its binaries' RUNPATH, so the programs it starts inherit no
 `LD_LIBRARY_PATH`. GPU drivers come from `/run/opengl-driver`, as for every nixpkgs program; outside
 NixOS that takes something like nixGL.
@@ -125,7 +126,7 @@ one gets `.g<commit>` appended and can't be released.
 | `warm-helium-cache.yml` | Fills the remote cache for a new Helium release before zelium is ported to it: [below](#cache-warm-up-for-a-new-helium) |
 | `warm-helium-shard.yml` | Called by `warm-helium-cache.yml`: one shard's compiles, and the job that attests and publishes its manifest |
 | `cache-check.yml` | Starts and stops the remote cache as a build part would, without compiling: whether a slot's manifest (and a warm-up's) verifies and loads |
-| `thinlto-check.yml` | Called by `build.yml` after some builds: links `helium` again without the ThinLTO cache and compares the bytes: [below](#thinlto-cache) |
+| `thinlto-check.yml` | Called by `build.yml` after some builds: links the browser (`zelium`) again without the ThinLTO cache and compares the bytes: [below](#thinlto-cache) |
 | `bump.yml` | Moves `zelium` to the newest commit of a branch, keeps `revision.txt` on an unreleased version, opens a PR (or pushes) |
 | `flake.yml` | Points the [Nix flake](#nix-and-nixos) at a release of `main` (`nix/sources.json`), once its tarballs' provenance checks out; called by `build.yml` and `repackage.yml` after a release |
 
@@ -298,18 +299,20 @@ details, the numbers behind them and how to port it to another platform: [docs/w
 
 ### ThinLTO cache
 
-The official build links `helium` with ThinLTO, and lld keeps the native code it generates for each
-module in `out/Default/thinlto-cache`, keyed by the module's bitcode, what it imports and exports,
+The official build links the browser, `zelium` (`helium` before zelium renamed it on 2026-12-18),
+with ThinLTO, and lld keeps the native code it generates for each module in
+`out/Default/thinlto-cache`, keyed by the module's bitcode, what it imports and exports,
 the symbol resolutions and the code generation options. Builds hand that cache on, so that a build
 whose modules mostly did not change (a zelium commit on the same Helium) reads them instead of
-generating them all again, which is most of the 27 min `helium` takes to link on a 4-core runner.
+generating them all again, which is most of the 27 min the browser takes to link on a 4-core runner.
 A new Helium brings a new PGO profile, every module's bitcode changes, and that first build links
 cold. Only x86_64 builds use it: they are the ones the check below covers.
 
 - The part that linked packs the entries its links read or wrote
   (`.github/scripts/thinlto_cache.py`), with a salt of the link configuration that LLVM's key
-  leaves out (clang's revision, the link rule, the `ldflags` and `libs` of the `helium` and
-  `chromedriver` links): an archive of another salt is not unpacked.
+  leaves out (clang's revision, the link rule, the `ldflags` and `libs` of the browser's and
+  `chromedriver` links, and their names): an archive of another salt is not unpacked, so the first
+  build after the rename linked cold.
 - `thinlto_publish` in `build-parts.yml`, GitHub-hosted and without build code like
   `cache_part_NN`, checks the archive against the digest the part reported and its format, attests
   it and publishes it to `<slot>.thinlto` on the cache server (`reapi-trust-proxy push-file`). A
@@ -331,7 +334,7 @@ cold. Only x86_64 builds use it: they are the ones the check below covers.
 Chromium warns that the cache can make a build non-deterministic (`thin_lto_enable_cache` in
 `build/config/compiler/BUILD.gn`, crbug.com/1486045, a restricted bug). So `thinlto-check.yml`
 measures it: after a build that linked with a restored cache and that `thinlto_plan` picks,
-beside the release, which does not wait for it, it takes the build's tree, links `helium` again
+beside the release, which does not wait for it, it takes the build's tree, links the browser again
 with an empty cache, and compares the binary and every entry the cold link wrote with the one of
 the same key that the build's link used. It runs on every such build until three checks in a row
 passed, then once a week (`thinlto-check` in `build.yml`: `auto`, `always`, `never`). When

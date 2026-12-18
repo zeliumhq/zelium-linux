@@ -6,7 +6,7 @@
 #                     stops so the next job can continue; writes status=running|completed to
 #                     GITHUB_OUTPUT
 #   _ci_step=all      prepares and compiles in one go, without a time limit
-#   _ci_step=relink   links helium again (the ThinLTO cache check, thinlto-check.yml)
+#   _ci_step=relink   links the browser again (the ThinLTO cache check, thinlto-check.yml)
 #   _ci_step=prepare-warm, build-warm
 #                     the cache warm-up (docs/warm-up.md): prepare_tree_warm, and compile_warm of
 #                     shard _warm_shard of _warm_shards; writes status=completed|timeout
@@ -77,28 +77,32 @@ compile() {
         echo "Task timed out after ${timeout_s}s; continuing in the next job."
         echo "status=running" >> "${GITHUB_OUTPUT:-/dev/null}"
         return 0
-    elif [ "$rc" -eq 0 ] && [ -x "${_out_dir}/helium" ] && [ -x "${_out_dir}/chromedriver" ]; then
+    elif [ "$rc" -eq 0 ] && [ -x "${_out_dir}/$(browser_binary)" ] \
+            && [ -x "${_out_dir}/chromedriver" ]; then
         echo "status=completed" >> "${GITHUB_OUTPUT:-/dev/null}"
     elif [ "$rc" -eq 0 ]; then
-        echo "the build finished, but ${_out_dir}/helium or chromedriver is missing" >&2
+        echo "the build finished, but ${_out_dir}/$(browser_binary) or chromedriver is missing" >&2
         rc=1
     fi
 
     return "$rc"
 }
 
-# The ThinLTO cache check (.github/workflows/thinlto-check.yml): links helium again in the tree the
-# build handed over, after thinlto_cache.py aside moved its ThinLTO cache and helium away, so with
-# an empty cache and without the cache server (siso --offline): only the link runs.
+# The ThinLTO cache check (.github/workflows/thinlto-check.yml): links the browser (zelium, helium
+# before zelium's rename) again in the tree the build handed over, after thinlto_cache.py aside
+# moved its ThinLTO cache and the binary away, so with an empty cache and without the cache server
+# (siso --offline): only the link runs.
 relink() {
+    local binary
+    binary="$(browser_binary)"
     cd "$_src_dir"
     export SISO_PATH="${_src_dir}/third_party/siso/cipd/siso"
     unset _reapi _reapi_address
     siso_cache_flags
-    python3 third_party/depot_tools/autoninja.py -C out/Default "${_siso_flags[@]}" helium
+    python3 third_party/depot_tools/autoninja.py -C out/Default "${_siso_flags[@]}" "$binary"
     siso_state_report
-    if [ ! -x "${_out_dir}/helium" ]; then
-        echo "the link wrote no ${_out_dir}/helium" >&2
+    if [ ! -x "${_out_dir}/${binary}" ]; then
+        echo "the link wrote no ${_out_dir}/${binary}" >&2
         return 1
     fi
 }
