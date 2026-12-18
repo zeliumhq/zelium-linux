@@ -143,12 +143,44 @@ jobs:
         with:
           subject-checksums: ${{ runner.temp }}/checksums.txt
 
+  # The packages start and work (smoke.yml); nothing is released without it.
+  smoke:
+    name: Smoke test
+    needs: package
+    if: ${{ !cancelled() && needs.package.result == 'success' }}
+    uses: ./.github/workflows/smoke.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      arch: ${{ inputs.arch }}
+
+  # A ref on this commit that lets the release job tag it with the run's token even after main's
+  # workflows changed (.github/scripts/release-anchor.sh).
+  anchor:
+    name: Hold the commit for the release
+    if: inputs.do-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read  # the age of earlier runs, whose refs it deletes
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Point refs/zelium-builds/${{ github.run_id }} at this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash ./.github/scripts/release-anchor.sh create
+
   release:
     name: Create release
-    needs: [source, package, attest]
+    needs: [source, package, attest, smoke]
     if: >-
       ${{ !cancelled() && inputs.do-release && needs.source.outputs.trusted == 'true'
-      && needs.attest.result == 'success' }}
+      && needs.attest.result == 'success' && needs.smoke.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
