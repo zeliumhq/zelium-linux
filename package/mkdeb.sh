@@ -39,7 +39,7 @@ mkdir -p "$_debbuild_dir"/{BUILD,SOURCES,SPECS,DEBS}
 ln -s "$_tarball" "$_debbuild_dir/SOURCES/"
 
 sed -e "s/@VERSION@/${ZELIUM_VERSION}/" \
-    -e "s/@DATE@/$(date -u +%Y-%m-%d)/" \
+    -e "s/@DATE@/$(date -u -d "@${SOURCE_DATE_EPOCH:?}" +%Y-%m-%d)/" \
     "$_current_dir/$_metainfo_name.in" > "$_debbuild_dir/SOURCES/$_metainfo_name"
 
 sed -e "s/@PACKAGE_VERSION@/${ZELIUM_PACKAGE_VERSION}/" \
@@ -61,7 +61,9 @@ if [ -n "$_missing" ]; then
     exit 1
 fi
 
-debbuild \
+# dpkg-deb takes SOURCE_DATE_EPOCH (scripts/package.sh) for the times in the .deb; its xz gets a
+# fixed number of threads, as in package.sh.
+DPKG_DEB_THREADS_MAX=4 debbuild \
     --define "_topdir $_debbuild_dir" \
     --define "debbuild 1" \
     --define "_arch $_deb_arch" \

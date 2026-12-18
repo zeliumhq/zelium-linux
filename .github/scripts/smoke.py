@@ -12,7 +12,8 @@ keep the two in step). The checks, in order:
    (Chromium <Chromium version>)".
 2. The browser starts headless with a fresh profile, and its DevTools endpoint answers.
 3. /json/version and Browser.getVersion name the expected Chromium version.
-4. chrome://version shows the product's name and the Helium and Chromium versions.
+4. chrome://version shows the product's name and the Helium and Chromium versions; on Linux,
+   chrome://sandbox says the renderers are sandboxed (unless --no-sandbox).
 5. A page from a local HTTP server loads and runs its script (it fetches a token from the server
    and puts it in its title), and the page renders (a screenshot).
 6. Until --alive seconds after the start: no target crashed, the browser still runs, the page's
@@ -354,12 +355,22 @@ def run_once(args, work, env):
         text = wait_for(devtools, version_page,
                         "document.readyState == 'complete' ? document.body.innerText : ''",
                         lambda value: bool(value and value.strip()), 'chrome://version')
-        summary = ' | '.join(line.strip() for line in text.splitlines()[:6] if line.strip())
+        summary = ' | '.join([line.strip() for line in text.splitlines() if '\t' in line][:3])
         log(f'chrome://version: {summary}')
         for want in (args.product, args.helium_version, args.chromium_version):
             if want not in text:
                 raise SmokeError(f'chrome://version does not say {want!r}:\n{text[:2000]}',
                                  retry=False)
+
+        # On Linux the renderers run in the sandbox (Windows' page says it another way).
+        if sys.platform.startswith('linux') and not args.no_sandbox:
+            sandbox_page = open_page(devtools, 'chrome://sandbox')
+            text = wait_for(devtools, sandbox_page,
+                            "document.readyState == 'complete' ? document.body.innerText : ''",
+                            lambda value: 'sandboxed' in (value or ''), 'chrome://sandbox')
+            if 'You are adequately sandboxed.' not in text:
+                raise SmokeError(f'chrome://sandbox:\n{text[:2000]}', retry=False)
+            log('chrome://sandbox: adequately sandboxed')
 
         # A web page that runs a script and talks to the server.
         url = f'http://127.0.0.1:{server.server_address[1]}/smoke.html'

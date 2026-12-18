@@ -88,9 +88,11 @@ jobs:
       version: ${{ steps.package.outputs.version }}
       checksums: ${{ steps.package.outputs.checksums }}
     steps:
+      # The whole history: the packages take the time of the build's commit (package/docker-package.sh).
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - uses: ./.github/actions/package
         id: package

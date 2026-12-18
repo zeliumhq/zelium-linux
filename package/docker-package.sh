@@ -32,6 +32,26 @@ fi
 retry docker buildx build --load -t "${_image}" -f "${_root_dir}/docker/package.Dockerfile" \
     "${_docker_image_args[@]}" "${_root_dir}/docker"
 
+# Every file in the packages gets one time, SOURCE_DATE_EPOCH, so that packaging the same build
+# again gives the same bytes (scripts/package.sh): the time of the commit of this repository the
+# tree was prepared at (release.env), or this checkout's when that commit isn't in it.
+# shellcheck source=scripts/release-env.sh
+. "${_root_dir}/scripts/release-env.sh"
+read_release_env "${_root_dir}/build/release.env"
+if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
+    if ! SOURCE_DATE_EPOCH="$(git -C "${_root_dir}" log -1 --format=%ct "${ZELIUM_LINUX_COMMIT}" 2>/dev/null)"; then
+        echo "warning: commit ${ZELIUM_LINUX_COMMIT} is not in this clone; the packages take the" \
+            "time of its HEAD instead" >&2
+        SOURCE_DATE_EPOCH="$(git -C "${_root_dir}" log -1 --format=%ct HEAD)"
+    fi
+fi
+if ! [[ "${SOURCE_DATE_EPOCH}" =~ ^[0-9]+$ ]]; then
+    echo "SOURCE_DATE_EPOCH is ${SOURCE_DATE_EPOCH}, not a number of seconds" >&2
+    exit 1
+fi
+export SOURCE_DATE_EPOCH
+echo "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH} ($(date -u -d "@${SOURCE_DATE_EPOCH}" +%FT%TZ))"
+
 _gpg_docker_flags=()
 if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
     _gpg_docker_flags=(-e GPG_PRIVATE_KEY -e GPG_PASSPHRASE -e SIGN_TARBALL=1)
@@ -53,6 +73,7 @@ cd "${_root_dir}" && docker run --rm -i \
     -e HOME=/home/builder \
     -e GNUPGHOME=/home/builder/.gnupg \
     -e MAKE_DEB="$_make_deb" \
+    -e SOURCE_DATE_EPOCH \
     -v "${_root_dir}:/repo:ro" \
     -v "${_root_dir}/build:/repo/build" \
     "${_image}" bash "/repo/scripts/package.sh" "$@"
