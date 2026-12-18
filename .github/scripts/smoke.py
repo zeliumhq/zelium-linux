@@ -262,11 +262,15 @@ class Browser:
         self.log_file.close()
 
     def log_tail(self):
-        try:
-            with open(self.log_path, encoding='utf-8', errors='replace') as file:
-                return file.read().splitlines()[-LOG_TAIL_LINES:]
-        except OSError:
-            return []
+        """The end of what it wrote to stderr, or of chrome_debug.log (Windows' GUI browser)"""
+        lines = []
+        for path in (self.log_path, os.path.join(self.profile, 'chrome_debug.log')):
+            try:
+                with open(path, encoding='utf-8', errors='replace') as file:
+                    lines += file.read().splitlines()
+            except OSError:
+                pass
+        return lines[-LOG_TAIL_LINES:]
 
     def crash_dumps(self):
         dumps = []

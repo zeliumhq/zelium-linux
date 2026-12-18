@@ -73,3 +73,27 @@ jobs:
           tar -tvf out1/*.tar.xz | head -5
           tar -tvf out2/*.tar.xz | head -5
           head -c 300 out1/*.zsync; echo; head -c 300 out2/*.zsync
+          a=$(ls out1/*.AppImage); b="out2/${a#out1/}"
+          echo "differing bytes: $(cmp -l "$a" "$b" | wc -l)"
+          cmp -l "$a" "$b" | head -40
+          off=$(chmod +x "$a" && "$a" --appimage-offset)
+          echo "squashfs offset: $off"
+          sudo apt-get install -y -qq squashfs-tools > /dev/null
+          for x in "$a" "$b"; do
+            tail -c +$((off + 1)) "$x" > "$x.sqfs"
+            unsquashfs -s "$x.sqfs" | head -20 > "$x.super"
+            unsquashfs -lln -full-precision "$x.sqfs" > "$x.list" 2>&1 || unsquashfs -lln "$x.sqfs" > "$x.list"
+            head -c "$off" "$x" | sha256sum
+          done
+          diff "$a.super" "$b.super" || true
+          diff "$a.list" "$b.list" | head -40 || true
+          cmp -l "$a.sqfs" "$b.sqfs" | wc -l
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: appimages
+          path: |
+            ${{ runner.temp }}/out1/*.AppImage
+            ${{ runner.temp }}/out2/*.AppImage
+          retention-days: 1
+          compression-level: 0

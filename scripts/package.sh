@@ -160,7 +160,9 @@ with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as ar
     for name in sys.stdin.read().splitlines():
         info = zipfile.ZipInfo(name, date_time)
         info.compress_type = zipfile.ZIP_DEFLATED
-        info.external_attr = (os.stat(os.path.join(out_dir, name)).st_mode & 0xFFFF) << 16
+        stat = os.stat(os.path.join(out_dir, name))
+        info.external_attr = (stat.st_mode & 0xFFFF) << 16
+        info.file_size = stat.st_size  # so that a file over 2 GiB gets zip64 headers
         info.create_system = 3
         with open(os.path.join(out_dir, name), "rb") as src, archive.open(info, "w") as dst:
             while chunk := src.read(1 << 20):
