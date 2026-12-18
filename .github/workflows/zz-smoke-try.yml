@@ -1,0 +1,15 @@
+name: smoke try (temporary)
+on:
+  push:
+    branches: [smoke-gate]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    uses: ./.github/workflows/smoke.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      arch: x86_64
+      run-id: "50259479895"
