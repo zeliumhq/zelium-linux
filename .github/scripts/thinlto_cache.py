@@ -61,7 +61,7 @@ MAX_META = 64 << 10
 MAX_ARCHIVE = 8 << 30
 MAX_ENTRY = 4 << 30
 MAX_TOTAL = 64 << 30
-MAX_ENTRIES = 200000
+MAX_ENTRIES = 400000
 LINK_EDGE = re.compile(rb'^build \./((?:helium|chromedriver)(?:\.unstripped)?): link ', re.M)
 LINK_VARS = re.compile(rb'^  (ldflags|libs) = (.*)$')
 SLOT = re.compile(r'[A-Za-z0-9_.-]{1,64}')
