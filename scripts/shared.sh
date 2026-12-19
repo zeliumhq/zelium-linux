@@ -5,9 +5,8 @@
 #   1. Chromium's source tarball and Helium's extra downloads
 #   2. Helium: pruned binaries, its patch series with its chromium/ files, its resources (icons)
 #      and its version numbers in chrome/VERSION
-#   3. zelium: its patches/series, strictly (patch --fuzz=0), and its chromium/ files, the way
-#      zelium's scripts/remote.sh applies them to its development builds, then its logo over
-#      Helium's (zelium's scripts/apply_branding.py, for a zelium that has it)
+#   3. Apply zelium's patches/series with --fuzz=0, copy its chromium/ files and replace
+#      Helium's logo with scripts/apply_branding.py when available.
 #   4. Helium's domain substitution, then the translations: Helium's and zelium's own through
 #      zelium's scripts/apply_i18n.py, or Helium's i18n_apply.py for a zelium without it
 #   5. GN args: Helium's flags.gn, helium-linux's flags.linux.gn, then flags.zelium.gn
@@ -164,11 +163,9 @@ zelium_patches() {
 # zelium's logo over the one Helium's resources put in (zelium's docs/branding.md), from the list
 # in zelium/branding/resources.txt. Without a stamp: helium_resources copies Helium's logo in
 # again on every run, and apply_branding.py writes a file only when its content differs, so a run
-# that changes nothing rebuilds nothing. The app icon in each size zelium draws (the sizes of
-# zelium's scripts/pack, 22 px included) goes to build/icons for scripts/package.sh, which runs
-# without the submodules: a panel then shows the drawing made for its size instead of scaling
-# down the 256 px one. A zelium without apply_branding.py keeps Helium's logo, and the packages
-# the build's product_logo_256.png only.
+# that changes nothing rebuilds nothing. Copy every available icon size, including 22 px,
+# to build/icons so scripts/package.sh can use them without the submodules. Older versions
+# without apply_branding.py keep Helium's logo and package only product_logo_256.png.
 zelium_branding() {
     local size
 
