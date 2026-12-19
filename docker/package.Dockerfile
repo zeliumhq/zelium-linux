@@ -22,7 +22,9 @@ RUN apt -y install --no-install-recommends \
     libudev1 libvulkan1 libx11-6 libxcb1 libxcomposite1 libxdamage1 \
     libxext6 libxfixes3 libxkbcommon0 libxrandr2
 
-## Install debbuild for .deb packaging (the clone is tried 5 times)
+# debbuild discovers libraries in filesystem order. Sort only auto-detected dependencies
+# before it writes DEBIAN/control. Keep the spec's explicit dependencies in their given order.
+COPY debbuild-sort.patch /tmp/debbuild-sort.patch
 RUN for attempt in 1 2 3 4 5; do \
         git clone --depth 1 --branch 24.12.0 https://github.com/debbuild/debbuild.git /tmp/debbuild \
             && break; \
@@ -32,6 +34,7 @@ RUN for attempt in 1 2 3 4 5; do \
     done \
     && cd /tmp/debbuild \
     && git checkout 65c140bf902aa4860709a899a0f197fd7aa05e56 \
+    && git apply /tmp/debbuild-sort.patch \
     && perl configure --prefix=/usr \
     && make \
     && make install \

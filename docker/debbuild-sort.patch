@@ -1,0 +1,9 @@
+diff --git a/debbuild b/debbuild
+index f313176..9b1ee24 100755
+--- a/debbuild
++++ b/debbuild
+@@ -1973,3 +1973,3 @@ sub getreqs {
+
+-  return @liblist;
++  return sort @liblist;
+ } # end getreqs()
