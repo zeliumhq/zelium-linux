@@ -10,7 +10,7 @@
 # The marker's mtime, written down next to it, lets import-cache.sh check that the next job
 # unpacked the tree with the same mtimes.
 #
-# tar deletes each file once it is packed: nothing reads the tree after this (the runner is
+# By default tar deletes each file once it is packed: nothing reads the tree after this (the runner is
 # discarded, a self-hosted one's checkout cleans build/ out), and the disk then never has to hold
 # the whole tree and its tarball (several GB more each part) at once, next to the swapfile.
 set -euxo pipefail
@@ -21,7 +21,7 @@ _marker="build/.mtime-marker"
 
 cd "$_base_dir"
 
-[ -d "build" ] || exit 1
+[ -d build ] && [ ! -L build ] || exit 1
 
 mkdir -p "$(dirname "$_cache_tar")"
 rm -rf "build/download_cache"
@@ -31,8 +31,46 @@ rm -f "$_marker" "$_marker.mtime"
 : > "$_marker"
 find "$_marker" -maxdepth 0 -printf '%T@\n' > "$_marker.mtime"
 
+# Only the final part of a fresh release link can discard the source tree.
+# Unfinished parts still need siso state, and an incremental link may need a
+# second link on another runner before it can promote the cache.
+paths=(build)
+options=(--remove-files)
+if [ "${RELEASE_BUILD:-}" = true ] && [ "${COLD_LINK:-}" = true ]; then
+    if [ "${BUILD_STATUS:-}" = completed ]; then
+        out=build/src/out/Default
+        for parent in build/src build/src/out "$out" "$out/locales"; do
+            if [ ! -d "$parent" ] || [ -L "$parent" ]; then
+                echo "::error::unexpected release directory: $parent"
+                exit 1
+            fi
+        done
+        # shellcheck source=scripts/package-inputs.sh
+        . ./scripts/package-inputs.sh
+        package_inputs "$out"
+        paths=("$_marker" "$_marker.mtime" build/release.env "$out/args.gn"
+               "${_runtime_files[@]/#/$out/}" "$out"/locales/*.pak)
+        if [ -e build/icons ] || [ -L build/icons ]; then
+            paths+=(build/icons)
+        fi
+        # The input tree came from a build container. Reject links and special
+        # files, including those nested under icons or hyphen-data.
+        bad="$(find "${paths[@]}" ! -type f ! -type d -print -quit)"
+        if [ -n "$bad" ]; then
+            echo "::error::unexpected link or special file in release inputs"
+            exit 1
+        fi
+        echo "Packing only the release inputs"
+        options=()
+    elif [ "$(df -Pk . | awk 'END {print $4}')" -ge $((32 * 1024 * 1024)) ]; then
+        # On roomy hosted runners, avoid unlinking hundreds of thousands of
+        # source files while tar is walking the tree. The runner is disposable.
+        options=()
+    fi
+fi
+
 df -h .
-tar --format=posix --pax-option=delete=atime,delete=ctime --remove-files -cf - "build" \
+tar --format=posix --pax-option=delete=atime,delete=ctime "${options[@]}" -cf - "${paths[@]}" \
     | zstd -f -T0 -3 -o "${_cache_tar}"
 ls -l "${_cache_tar}"
 df -h .

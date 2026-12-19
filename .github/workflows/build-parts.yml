@@ -57,6 +57,10 @@ on:
         required: false
         type: boolean
         default: false
+      release-check:
+        description: Exercise the release path without access to GPG signing keys
+        type: boolean
+        default: false
       cold-link:
         description: Skip restoring ThinLTO objects, even when the compile cache is enabled
         required: true
@@ -83,6 +87,7 @@ permissions:
 
 env:
   ARCH: ${{ inputs.arch }}
+  RELEASE_BUILD: ${{ inputs.cold-link && !inputs.repro && inputs.zelium-ref == '' && 'true' || 'false' }}
   COLD_LINK: ${{ inputs.cold-link && 'true' || 'false' }}
   # The remote compile cache (.github/actions/reapi-cache-start). Only a build of main and of the
   # pinned zelium on one of GitHub's own runner labels writes (the list below, again in the
@@ -150,6 +155,8 @@ jobs:
         uses: ./.github/actions/builder-image
         with:
           outputs: type=docker,dest=/tmp/zelium-builder.tar
+          # Normal builds refresh the builder layers. Releases only consume them.
+          export-cache: ${{ env.RELEASE_BUILD != 'true' }}
 
       # Every part loads this image, and the chain can run for up to 10 parts of 6 hours: with a
       # day's retention it expired before the sixth part (all ten take 30-40 h on a 2-core runner).
@@ -1030,11 +1037,11 @@ jobs:
         id: package
         with:
           gpg-private-key: >-
-            ${{ inputs.cold-link && !inputs.repro && github.ref == 'refs/heads/main' && inputs.zelium-ref == '' &&
+            ${{ inputs.cold-link && !inputs.repro && !inputs.release-check && github.ref == 'refs/heads/main' && inputs.zelium-ref == '' &&
             contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) &&
             secrets.GPG_PRIVATE_KEY || '' }}
           gpg-passphrase: >-
-            ${{ inputs.cold-link && !inputs.repro && github.ref == 'refs/heads/main' && inputs.zelium-ref == '' &&
+            ${{ inputs.cold-link && !inputs.repro && !inputs.release-check && github.ref == 'refs/heads/main' && inputs.zelium-ref == '' &&
             contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) &&
             secrets.GPG_PASSPHRASE || '' }}
 

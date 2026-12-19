@@ -6,6 +6,16 @@ set -euxo pipefail
 
 df -h / /mnt 2>/dev/null || df -h /
 
+# A completed x86_64 tree is about 30 GiB. Keep room for the incoming
+# archive, swap and temporary files even on runners with a single disk.
+if [ "${RELEASE_BUILD:-}" = true ]; then
+    available="$(df -Pk . | awk 'END {print $4}')"
+    if [ "$available" -ge $((72 * 1024 * 1024)) ]; then
+        echo "Skipping cleanup: at least 72 GiB available for the release build"
+        exit 0
+    fi
+fi
+
 sudo rm -rf /usr/local/lib/android \
             /usr/local/.ghcup \
             /usr/lib/jvm \

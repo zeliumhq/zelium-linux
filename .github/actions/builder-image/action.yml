@@ -5,6 +5,10 @@ description: >-
   buildkit and Debian images come from) refuses a pull now and then.
 
 inputs:
+  export-cache:
+    description: "Save updated builder layers in the GitHub Actions cache"
+    required: false
+    default: "true"
   outputs:
     description: >-
       Where the image goes, as docker/build-push-action's outputs: type=docker loads it into
@@ -31,7 +35,7 @@ runs:
         tags: zelium-builder:trixie-slim
         outputs: ${{ inputs.outputs }}
         cache-from: type=gha
-        cache-to: type=gha,mode=max,ignore-error=true
+        cache-to: ${{ inputs.export-cache == 'true' && 'type=gha,mode=max,ignore-error=true' || '' }}
 
     - name: Wait a minute
       if: steps.image.outcome != 'success'
@@ -53,4 +57,4 @@ runs:
         tags: zelium-builder:trixie-slim
         outputs: ${{ inputs.outputs }}
         cache-from: type=gha
-        cache-to: type=gha,mode=max,ignore-error=true
+        cache-to: ${{ inputs.export-cache == 'true' && 'type=gha,mode=max,ignore-error=true' || '' }}

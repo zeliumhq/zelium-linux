@@ -18,10 +18,11 @@ on:
       mode:
         description: >-
           parts: chained jobs of up to 6 h each, for GitHub-hosted runners.
+          release-check: run the release build and smoke tests without signing with GPG or publishing.
           single: one long job, for self-hosted runners only (never released, reads the cache only).
           default: the ZELIUM_BUILD_MODE repository variable, else parts
         type: choice
-        options: [default, parts, single]
+        options: [default, parts, release-check, single]
         default: default
       zelium-ref:
         description: "Build this branch, tag or commit of zeliumhq/zelium instead of the pinned one (no release then)"
@@ -68,7 +69,7 @@ permissions:
 jobs:
   parts:
     name: Build ${{ matrix.arch }} (chained jobs)
-    if: (inputs.mode != 'default' && inputs.mode || vars.ZELIUM_BUILD_MODE || 'parts') == 'parts'
+    if: inputs.mode == 'release-check' || (inputs.mode != 'default' && inputs.mode || vars.ZELIUM_BUILD_MODE || 'parts') == 'parts'
     strategy:
       matrix:
         arch: ${{ fromJSON(inputs.arch == 'both' && '["x86_64","arm64"]' || format('["{0}"]', inputs.arch)) }}
@@ -92,7 +93,8 @@ jobs:
       use-cache: ${{ inputs.use-cache }}
       thinlto-check: ${{ inputs.thinlto-check }}
       # Releases keep the verified compile cache but never reuse a previous link.
-      cold-link: ${{ inputs.do-release || inputs.repro }}
+      cold-link: ${{ inputs.do-release || inputs.repro || inputs.mode == 'release-check' }}
+      release-check: ${{ inputs.mode == 'release-check' }}
       repro: ${{ inputs.repro }}
 
   single:
@@ -137,7 +139,7 @@ jobs:
   # it with the run's token even after main's workflows changed (.github/scripts/release-anchor.sh).
   anchor:
     name: Hold the commit for the release
-    if: github.ref == 'refs/heads/main' && inputs.do-release && inputs.zelium-ref == '' && !inputs.repro
+    if: github.ref == 'refs/heads/main' && inputs.do-release && inputs.mode != 'release-check' && inputs.zelium-ref == '' && !inputs.repro
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -160,7 +162,7 @@ jobs:
     name: Create release
     needs: [parts, single, smoke]
     if: >-
-      ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.do-release && inputs.zelium-ref == '' && !inputs.repro
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.do-release && inputs.mode != 'release-check' && inputs.zelium-ref == '' && !inputs.repro
       && needs.parts.result == 'success' && needs.smoke.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:

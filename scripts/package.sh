@@ -27,11 +27,9 @@ _release_dir="$_build_dir/release"
 _app_dir="$_release_dir/Zelium.AppDir"
 
 _app_name="zelium"
-if [ -e "$_out_dir/zelium" ]; then
-    _binary="zelium"
-else
-    _binary="helium"
-fi
+# shellcheck source=scripts/package-inputs.sh
+. "$_current_dir/package-inputs.sh"
+package_inputs "$_out_dir"
 
 # Data out of the build container, not code (see scripts/release-env.sh).
 # shellcheck source=scripts/release-env.sh
@@ -63,15 +61,6 @@ _signing=false
 if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
     _signing=true
 fi
-
-# The binary and its crash handler, then the list.
-_runtime_files=("$_binary" "${_binary}_crashpad_handler")
-while read -r file; do
-    case "$file" in
-        ''|'#'*) continue ;;
-    esac
-    _runtime_files+=("$file")
-done < "$_root_dir/package/runtime-files.txt"
 
 # Everything the packages take from the build, checked before anything is copied: a build that
 # lacks some of it fails here once, naming all of it.

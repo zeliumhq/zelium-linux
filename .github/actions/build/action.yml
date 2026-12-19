@@ -296,6 +296,8 @@ runs:
 
     - name: Export build cache
       shell: bash
+      env:
+        BUILD_STATUS: ${{ steps.build.outputs.status }}
       run: |
         rm -f ".github/cache/thinlto-${ARCH}.tar.zst"
         bash ./.github/scripts/export-cache.sh

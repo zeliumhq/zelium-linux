@@ -137,8 +137,11 @@ the architectures are inputs of `build.yml`:
 
 - `runner`: a runner label (`ubuntu-latest`, a larger runner's name) or a JSON array of labels
   (`["self-hosted","linux","x64"]`). Empty uses the `ZELIUM_RUNNER` variable, else `ubuntu-latest`.
-- `mode`: `parts` (any runner) or `single` (self-hosted only: one job of up to 72 h, read-only
-  cache, no provenance, no release). `default` uses the `ZELIUM_BUILD_MODE` variable, else `parts`.
+- `mode` defaults to the `ZELIUM_BUILD_MODE` variable or `parts`. Use `parts` for chained jobs
+  or `single` for one self-hosted job of up to 72 h with a read-only cache and no release.
+  `release-check` runs the chained release path, including a fresh link, provenance and smoke
+  tests on a standard GitHub runner. It skips GPG signing, tagging and publication even if
+  `do-release` is set. Its artifacts cannot be repackaged for publication.
 - `arch`: `x86_64`, `arm64` or `both`. arm64 is cross-compiled on an x86_64 runner.
 - `use-cache`: the [remote compile cache](#build-cache-and-verifying-releases) (on by default).
   Off builds without any cache, and so does any build of a `zelium-ref`.
@@ -254,8 +257,13 @@ A Chromium official build (ThinLTO, CFI) is heavy for GitHub's standard runners:
   apart (`scripts/retry.sh`). A part stops compiling 5 h 15 min into its job at the latest, which
   leaves slow downloads no way to crowd out handing the tree on before the 6 h limit. The builder
   image artifact is kept 3 days, long enough for all ten parts.
-- `cleanup.sh` frees the runner's disk, in the package job too. `export-cache.sh` deletes the
-  tree as it packs it, so the disk never holds both. `setup-swap.sh`, right before each compile,
+- Releases and `release-check` reuse available builder image layers without waiting for a cache
+  upload. On runners with at least 72 GiB free, they skip the disk cleanup. Each unfinished
+  part still transfers the full tree. On a tight disk, tar removes files as it packs them.
+  After the final fresh link, only packaging inputs travel to the package job. These include the
+  unstripped binaries for the symbols zip, runtime files, locales, icons, GN arguments and release
+  metadata. Builds that can require another link keep their full tree.
+- `setup-swap.sh`, right before each compile,
   tops swap up to 16 GB on runners with less than 32 GB of memory, so that the LTO link of
   `chrome` survives on a 7 GB runner, slowly. The swapfile goes on the runner's temporary disk if
   it has one, and on the build's disk only as far as that leaves 40 GB free for the build.
