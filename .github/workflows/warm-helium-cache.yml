@@ -1,7 +1,7 @@
 name: Warm up the cache for a Helium release
 
 # Fills the remote compile cache for a new Helium before zelium is ported to it, so that the
-# official build that follows starts warm (docs/warm-up.md). A Cloudflare Worker dispatches it when
+# official build that follows starts warm (docs/warm-up.md). A scheduled check dispatches it when
 # imputnet/helium-linux publishes a release; it can be run by hand as well.
 #
 # prep prepares the tree as the official build does, with the zelium commit this repository pins

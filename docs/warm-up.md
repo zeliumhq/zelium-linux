@@ -7,11 +7,11 @@ hits, 99.3 %). The warm-up fills the cache for the new Helium while zelium is st
 to it, so that the official build of the ported zelium starts warm.
 
 ```
-Cloudflare Worker (new imputnet/helium-linux release)
+release check (new imputnet/helium-linux release)
   └─ dispatch warm-helium-cache.yml on main, helium-tag=A.B.C.D
        check ─┬─ proxy ─────────────┐
               └─ prep (≈40 min) ────┴─ shard 1..12 (compile ≤ 5 h 15 min, publish) ─ summary, cleanup
-meanwhile: an agent ports zelium to the release, then the official build.yml runs on the warm cache
+meanwhile: zelium is ported to the release, then the official build.yml runs on the warm cache
 ```
 
 Run it by hand with:
@@ -69,12 +69,11 @@ arguments; codegen steps they need run in every shard, locally.
 Limits it keeps to: the free plan runs at most 20 jobs at a time across the whole `zeliumhq`
 organization (every repository together); jobs over that wait in a queue, they don't fail. The
 default of 12 shards (`shards`, 1 to 16) leaves room for a Windows build and pull requests; when a
-Windows warm-up runs at the same time (the Worker dispatches both), the two should stay under
-about 18 together. Each shard costs ~30 minutes of fixed work (downloading and unpacking the tree,
-the codegen steps its compiles need), so past ~12 shards more runners save little.
-`ubuntu-latest` has 4 cores and 16 GB (swap is added as in the official build); each shard is one
-runner, one proxy, one upstream connection pool, far below HAProxy's 128 connections per IP. A
-shard stops compiling 5 h 15 min into its job and still publishes what it compiled.
+Windows warm-up runs at the same time, keep the combined shard count under 18. Each shard
+spends about 30 minutes downloading and unpacking the tree and running code generation, so
+using more than 12 shards saves little time. Each shard runs on `ubuntu-latest` with 4 cores,
+16 GB of RAM and the same swap configuration as an official build. It uses a single upstream
+connection pool and stops compiling after 5 h 15 min to leave time to publish its results.
 
 ## Manifests, signers and slots
 
