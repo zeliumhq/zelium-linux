@@ -57,6 +57,10 @@ on:
         required: false
         type: boolean
         default: false
+      release-build:
+        description: Request signing only for a publishable build
+        type: boolean
+        default: false
       release-check:
         description: Exercise the release path without access to GPG signing keys
         type: boolean
@@ -87,8 +91,9 @@ permissions:
 
 env:
   ARCH: ${{ inputs.arch }}
-  RELEASE_BUILD: ${{ inputs.cold-link && !inputs.repro && inputs.zelium-ref == '' && 'true' || 'false' }}
-  COLD_LINK: ${{ inputs.cold-link && 'true' || 'false' }}
+  THINLTO_CHECK: ${{ inputs.thinlto-check }}
+  RELEASE_BUILD: ${{ (inputs.release-build || inputs.release-check) && !inputs.repro && inputs.zelium-ref == '' && 'true' || 'false' }}
+  COLD_LINK: ${{ (inputs.cold-link || inputs.repro) && 'true' || 'false' }}
   # The remote compile cache (.github/actions/reapi-cache-start). Only a build of main and of the
   # pinned zelium on one of GitHub's own runner labels writes (the list below, again in the
   # cache_part and attest jobs): it stores its compile results, and a cache_part job attests and
@@ -1037,11 +1042,11 @@ jobs:
         id: package
         with:
           gpg-private-key: >-
-            ${{ inputs.cold-link && !inputs.repro && !inputs.release-check && github.ref == 'refs/heads/main' && inputs.zelium-ref == '' &&
+            ${{ inputs.release-build && !inputs.repro && !inputs.release-check && github.ref == 'refs/heads/main' && inputs.zelium-ref == '' &&
             contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) &&
             secrets.GPG_PRIVATE_KEY || '' }}
           gpg-passphrase: >-
-            ${{ inputs.cold-link && !inputs.repro && !inputs.release-check && github.ref == 'refs/heads/main' && inputs.zelium-ref == '' &&
+            ${{ inputs.release-build && !inputs.repro && !inputs.release-check && github.ref == 'refs/heads/main' && inputs.zelium-ref == '' &&
             contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) &&
             secrets.GPG_PASSPHRASE || '' }}
 
@@ -1056,7 +1061,9 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.package.result == 'success' && inputs.zelium-ref == ''
       && (inputs.cold-link || inputs.arch != 'x86_64' || !inputs.use-cache
-          || needs.thinlto_plan.outputs.base == 'cold' || needs.thinlto_check.result == 'success')
+          || needs.thinlto_plan.outputs.base == 'cold' || needs.thinlto_check.result == 'success'
+          || ((inputs.release-build || inputs.release-check) && !inputs.repro
+              && needs.thinlto_plan.outputs.check == 'false' && needs.thinlto_plan.outputs.base != ''))
       && contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30

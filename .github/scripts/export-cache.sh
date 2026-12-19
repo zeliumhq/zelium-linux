@@ -31,12 +31,12 @@ rm -f "$_marker" "$_marker.mtime"
 : > "$_marker"
 find "$_marker" -maxdepth 0 -printf '%T@\n' > "$_marker.mtime"
 
-# Only the final part of a fresh release link can discard the source tree.
-# Unfinished parts still need siso state, and an incremental link may need a
-# second link on another runner before it can promote the cache.
+# A scheduled link comparison still needs the full tree. Otherwise the release
+# package job only needs runtime files, even when the link reused cached objects.
 paths=(build)
 options=(--remove-files)
-if [ "${RELEASE_BUILD:-}" = true ] && [ "${COLD_LINK:-}" = true ]; then
+if [[ "${RELEASE_BUILD:-}" = true && ( "${COLD_LINK:-}" = true ||
+        "${LINK_BASE:-}" = cold || "${THINLTO_CHECK:-}" = never ) ]]; then
     if [ "${BUILD_STATUS:-}" = completed ]; then
         out=build/src/out/Default
         for parent in build/src build/src/out "$out" "$out/locales"; do

@@ -70,7 +70,7 @@ outputs:
   thinlto-base:
     description: >-
       The SHA-256 of the ThinLTO cache archive this build restored and linked with, else 'cold'
-    value: ${{ steps.build.outputs.status == 'completed' && steps.thinlto.outputs.base || '' }}
+    value: ${{ steps.build.outputs.status == 'completed' && steps.link-base.outputs.base || '' }}
   status:
     description: "'running' if the build isn't complete, 'completed' if it is"
     value: ${{ steps.build.outputs.status }}
@@ -203,6 +203,26 @@ runs:
         rm -f "$ARCHIVE" build/.thinlto-restored
         echo "$base" > build/.thinlto-restored
 
+    # Record the input independently of optional archive creation. A verified hit
+    # without a comparison can be used, but cannot replace the shared archive.
+    - name: Record the ThinLTO input
+      id: link-base
+      if: inputs.step != 'prepare' && env.ARCH == 'x86_64' && env.COLD_LINK != '' && inputs.cache != 'off'
+      shell: bash
+      env:
+        CACHE_MODE: ${{ steps.cache.outputs.mode || 'off' }}
+      run: |
+        base=cold
+        if [ "$COLD_LINK" = false ] && { [ "$CACHE_MODE" != off ] || [ -e build/.thinlto-restored ]; }; then
+          test -f build/.thinlto-restored && test ! -L build/.thinlto-restored || exit 1
+          base="$(head -c 100 build/.thinlto-restored | sed -n 's/^restored \([0-9a-f]\{64\}\)$/\1/p')"
+          if [ -z "$base" ]; then
+            grep -qx cold build/.thinlto-restored || exit 1
+            base=cold
+          fi
+        fi
+        echo "base=${base}" >> "$GITHUB_OUTPUT"
+
     # Sets the entries' times back, so that the pack step after the compile can tell which ones
     # this part's links read or wrote: only those go to the next build.
     - name: Mark the ThinLTO cache
@@ -263,23 +283,14 @@ runs:
       id: thinlto
       if: >-
         ${{ steps.build.outputs.status == 'completed' && steps.cache.outputs.mode == 'write'
-        && steps.cache-stop.outcome == 'success' && steps.thinlto-mark.outcome == 'success' }}
+        && steps.cache-stop.outcome == 'success' && steps.thinlto-mark.outcome == 'success'
+        && (steps.link-base.outputs.base == 'cold' || env.THINLTO_CHECK != 'never') }}
       continue-on-error: true
       shell: bash
       env:
         SLOT: ${{ inputs.cache-slot }}
         HELIUM_KEY: ${{ steps.helium.outputs.key }}
       run: |
-        base=cold
-        if [ "$COLD_LINK" = false ]; then
-          test -f build/.thinlto-restored && test ! -L build/.thinlto-restored || exit 1
-          base="$(head -c 100 build/.thinlto-restored | sed -n 's/^restored \([0-9a-f]\{64\}\)$/\1/p')"
-          if [ -z "$base" ]; then
-            grep -qx cold build/.thinlto-restored || exit 1
-            base=cold
-          fi
-        fi
-        echo "base=${base}" >> "$GITHUB_OUTPUT"
         python3 .github/scripts/thinlto_cache.py pack build/src/out/Default \
           "${RUNNER_TEMP}/zelium-thinlto/mark.json" ".github/cache/thinlto-${ARCH}.tar.zst" "${SLOT}.thinlto"
 
@@ -298,6 +309,7 @@ runs:
       shell: bash
       env:
         BUILD_STATUS: ${{ steps.build.outputs.status }}
+        LINK_BASE: ${{ steps.link-base.outputs.base }}
       run: |
         rm -f ".github/cache/thinlto-${ARCH}.tar.zst"
         bash ./.github/scripts/export-cache.sh

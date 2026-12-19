@@ -139,7 +139,7 @@ the architectures are inputs of `build.yml`:
   (`["self-hosted","linux","x64"]`). Empty uses the `ZELIUM_RUNNER` variable, else `ubuntu-latest`.
 - `mode` defaults to the `ZELIUM_BUILD_MODE` variable or `parts`. Use `parts` for chained jobs
   or `single` for one self-hosted job of up to 72 h with a read-only cache and no release.
-  `release-check` runs the chained release path, including a fresh link, provenance and smoke
+  `release-check` runs the chained release path, including verified cache reuse, provenance and smoke
   tests on a standard GitHub runner. It skips GPG signing, tagging and publication even if
   `do-release` is set. Its artifacts cannot be repackaged for publication.
 - `arch`: `x86_64`, `arm64` or `both`. arm64 is cross-compiled on an x86_64 runner.
@@ -260,7 +260,7 @@ A Chromium official build (ThinLTO, CFI) is heavy for GitHub's standard runners:
 - Releases and `release-check` reuse available builder image layers without waiting for a cache
   upload. On runners with at least 72 GiB free, they skip the disk cleanup. Each unfinished
   part still transfers the full tree. On a tight disk, tar removes files as it packs them.
-  After the final fresh link, only packaging inputs travel to the package job. These include the
+  When no comparison is due, only packaging inputs travel to the package job. These include the
   unstripped binaries for the symbols zip, runtime files, locales, icons, GN arguments and release
   metadata. Builds that can require another link keep their full tree.
 - `setup-swap.sh`, right before each compile,
@@ -386,10 +386,11 @@ anything differs, or the check cannot finish, it fails and replaces `<slot>.thin
 marker: the next builds link cold, a build that restored the cache before the reset does not
 publish, and the next three builds that restore one are checked again.
 
-Releases always link from scratch while retaining verified compile hits. Only a fresh link or
-a successful comparison can seed the next link cache. Unchecked incremental builds can reuse
-the last verified cache but cannot replace it. Repackaging for release requires proof of a
-fresh link in the original run.
+On x86_64, releases and `release-check` can reuse the same verified ThinLTO archive.
+An unavailable, unverified or incompatible archive means a fresh link. The automatic schedule
+is resolved before the build so a comparison keeps the full tree. A failed comparison blocks
+release. Only a fresh link or a successful comparison can seed the next link cache.
+Repackaging for release still requires a fresh link in the original run.
 
 `repro: true` in `build.yml` builds the pinned zelium from nothing, with the same GN args as any
 build, but in a read-only slot of its own (`<slot>-repro`) that holds no manifest, warm-up or

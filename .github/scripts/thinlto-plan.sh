@@ -27,7 +27,8 @@ decide() {
     echo "ThinLTO cache check: **$1** ($2)" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 }
 
-if ! [[ "${THINLTO_BASE:-}" =~ ^[0-9a-f]{64}$ ]]; then
+# --schedule asks whether to check a hit before we know if the cache will be restored.
+if [[ "${1:-}" != --schedule && ! "${THINLTO_BASE:-}" =~ ^[0-9a-f]{64}$ ]]; then
     decide false "this build linked without a restored ThinLTO cache"
     exit 0
 fi

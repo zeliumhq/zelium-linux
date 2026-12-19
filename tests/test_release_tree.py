@@ -24,7 +24,7 @@ class ReleaseTreeTest(unittest.TestCase):
         self.out = self.build / 'src/out/Default'
         self.out.mkdir(parents=True)
         self.env = dict(os.environ, ARCH='x86_64', COLD_LINK='true',
-                        RELEASE_BUILD='true', BUILD_STATUS='completed')
+                        RELEASE_BUILD='true', BUILD_STATUS='completed', THINLTO_CHECK='always')
         self.obj = self.out / 'obj/main.o'
         self.obj.parent.mkdir()
         self.obj.write_bytes(b'object')
@@ -65,6 +65,19 @@ class ReleaseTreeTest(unittest.TestCase):
         for file in expected:
             self.assertEqual(file.read_bytes(), file.name.encode())
         self.assertTrue(os.access(self.out / 'zelium', os.X_OK))
+
+    def test_release_with_cached_link_and_no_comparison(self):
+        self.env.update(COLD_LINK='false', THINLTO_CHECK='never')
+        self.inputs()
+        self.transfer()
+        self.assertTrue((self.out / 'zelium').exists())
+        self.assertFalse(self.obj.exists())
+
+    def test_cache_miss_needs_no_comparison(self):
+        self.env.update(COLD_LINK='false', LINK_BASE='cold')
+        self.inputs()
+        self.transfer()
+        self.assertFalse(self.obj.exists())
 
     def test_older_tree_without_icons(self):
         self.inputs('helium', icons=False)
@@ -117,3 +130,24 @@ class ReleaseTreeTest(unittest.TestCase):
                 marker = self.root / 'cleaned'
                 self.assertEqual(marker.exists(), clean)
                 marker.unlink(missing_ok=True)
+
+
+class ReleaseLinkTest(unittest.TestCase):
+    def test_comparison_requires_a_restored_archive(self):
+        plan = ROOT / '.github/scripts/thinlto-plan.sh'
+        for base, policy, args, expected in (
+                ('cold', 'always', [], 'false'), ('a' * 64, 'always', [], 'true'),
+                ('b' * 64, 'never', [], 'false'), ('', 'always', ['--schedule'], 'true')):
+            with self.subTest(base=base, policy=policy, args=args), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / 'outputs'
+                env = dict(os.environ, THINLTO_BASE=base, THINLTO_CHECK=policy,
+                           GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=os.devnull)
+                subprocess.run(['bash', str(plan), *args], env=env, check=True, capture_output=True)
+                self.assertEqual(output.read_text().strip(), f'check={expected}')
+
+    def test_signing_is_separate_from_cache_selection(self):
+        parts = (ROOT / '.github/workflows/build-parts.yml').read_text()
+        self.assertEqual(parts.count("inputs.release-build && !inputs.repro && !inputs.release-check"), 2)
+        self.assertIn("needs.thinlto_plan.outputs.check == 'true' && needs.thinlto_check.result == 'success'", parts)
+        self.assertIn("needs.thinlto_plan.outputs.check == 'false' && needs.thinlto_plan.outputs.base != ''", parts)
+        self.assertIn("inputs.cold-link || inputs.repro", parts)

@@ -67,9 +67,37 @@ permissions:
   contents: read
 
 jobs:
+  # Resolve auto before exporting the build tree. Only a scheduled comparison needs
+  # all the object files in addition to the packaging inputs.
+  link_schedule:
+    name: Schedule the release link comparison
+    if: >-
+      (inputs.do-release || inputs.mode == 'release-check') && !inputs.repro &&
+      inputs.arch != 'arm64' && inputs.use-cache && inputs.zelium-ref == '' &&
+      inputs.thinlto-check == 'auto' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      check: ${{ steps.plan.outputs.check }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/thinlto-plan.sh --schedule
+
   parts:
+    needs: link_schedule
     name: Build ${{ matrix.arch }} (chained jobs)
-    if: inputs.mode == 'release-check' || (inputs.mode != 'default' && inputs.mode || vars.ZELIUM_BUILD_MODE || 'parts') == 'parts'
+    if: >-
+      !cancelled() && !failure() && (inputs.mode == 'release-check' ||
+      (inputs.mode != 'default' && inputs.mode || vars.ZELIUM_BUILD_MODE || 'parts') == 'parts')
     strategy:
       matrix:
         arch: ${{ fromJSON(inputs.arch == 'both' && '["x86_64","arm64"]' || format('["{0}"]', inputs.arch)) }}
@@ -91,9 +119,13 @@ jobs:
       zelium-ref: ${{ inputs.zelium-ref }}
       pgo: ${{ inputs.pgo }}
       use-cache: ${{ inputs.use-cache }}
-      thinlto-check: ${{ inputs.thinlto-check }}
-      # Releases keep the verified compile cache but never reuse a previous link.
-      cold-link: ${{ inputs.do-release || inputs.repro || inputs.mode == 'release-check' }}
+      thinlto-check: >-
+        ${{ needs.link_schedule.outputs.check == 'false' && 'never' ||
+            needs.link_schedule.outputs.check == 'true' && 'always' || inputs.thinlto-check }}
+      release-build: ${{ inputs.do-release }}
+      cold-link: >-
+        ${{ inputs.repro || ((inputs.do-release || inputs.mode == 'release-check') &&
+            (!inputs.use-cache || matrix.arch != 'x86_64')) }}
       release-check: ${{ inputs.mode == 'release-check' }}
       repro: ${{ inputs.repro }}
 
