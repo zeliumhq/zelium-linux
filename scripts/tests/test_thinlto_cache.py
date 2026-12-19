@@ -9,6 +9,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[2] / '.github' / 'scripts' / 'thinlto_cache.py'
 _spec = importlib.util.spec_from_file_location('thinlto_cache', SCRIPT)
@@ -27,7 +28,9 @@ class ThinLTOCacheTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(subprocess.run, ['rm', '-rf', str(self.tmp)])
-        os.environ.pop('GITHUB_OUTPUT', None)
+        env = patch.dict(os.environ, HELIUM_KEY='0.23.0.1-06097161ed8d', GITHUB_OUTPUT='')
+        env.start()
+        self.addCleanup(env.stop)
         self.out = self.tree(self.tmp / 'a')
 
     def tree(self, root, ldflags='-Wl,--icf=all -Wl,--thinlto-cache-dir=thinlto-cache'):
