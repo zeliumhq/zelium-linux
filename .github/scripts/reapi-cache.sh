@@ -327,11 +327,21 @@ verify_manifest() {
 # Starts the proxy with the given flags in the background and waits until its control file shows
 # it is serving (it has read the mTLS files by then). Returns 1 when it exits first or takes over a
 # minute. None of the job's secrets reach the process's environment.
+#
+# Each start logs to a serve.log of its own: the log of an earlier attempt moves to serve.N.log,
+# where a process of that attempt still going keeps writing (the same file), so stop never takes
+# that attempt's final counters for this one's.
 __serve() {
-    local pid i
+    local pid i n=1
 
     rm -f "${state}/control.json"
     mkdir -p "${state}/spool"
+    if [ -e "${state}/serve.log" ]; then
+        while [ -e "${state}/serve.${n}.log" ]; do
+            n=$((n + 1))
+        done
+        mv "${state}/serve.log" "${state}/serve.${n}.log"
+    fi
     env -u ZELIUM_CACHE_ENDPOINT -u ZELIUM_CACHE_CA_CERT -u ZELIUM_CACHE_CLIENT_CERT \
         -u ZELIUM_CACHE_CLIENT_KEY -u GH_TOKEN -u GITHUB_TOKEN \
         nohup "$proxy" serve "$@" < /dev/null >> "${state}/serve.log" 2>&1 &
@@ -349,7 +359,13 @@ __serve() {
         sleep 0.5
     done
     echo "reapi-trust-proxy is not ready after a minute"
+    # Gone before another attempt starts, so that it can't write that one's control file.
     kill "$pid" 2>/dev/null || true
+    for ((i = 0; i < 20; i++)); do
+        kill -0 "$pid" 2>/dev/null || return 1
+        sleep 0.5
+    done
+    kill -9 "$pid" 2>/dev/null || true
     return 1
 }
 
@@ -719,8 +735,8 @@ cmd_stop() {
         cat "${state}/summary.md" >> "$summary"
     fi
 
-    # If stop lost its reply, require the proxy's final counters.
-    # Never publish a manifest from the log alone.
+    # If stop lost its reply, require the proxy's final counters: from serve.log, which only the
+    # proxy started last wrote to (__serve). Never publish a manifest from the log alone.
     if [ -z "$stats" ] && [ -f "${state}/serve.log" ]; then
         saved=false
         stats="$(sed -n 's/^.*final stats: {/stats: {/p' "${state}/serve.log" | tail -n 1)"
@@ -731,7 +747,8 @@ cmd_stop() {
         echo "publish=false" >> "$output"
         return 1
     fi
-    logged="$(cat "${state}/serve.log" "${state}/pull.log" 2>/dev/null | grep -c 'SECURITY:' || true)"
+    # Every attempt's log counts here: a blob rejected by any of them fails the job.
+    logged="$(cat "${state}"/serve*.log "${state}/pull.log" 2>/dev/null | grep -c 'SECURITY:' || true)"
     if [ "$logged" -gt "$mismatch" ]; then
         mismatch="$logged"
     fi
