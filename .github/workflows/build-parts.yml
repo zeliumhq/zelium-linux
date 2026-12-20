@@ -110,11 +110,10 @@ jobs:
       check: ${{ steps.plan.outputs.check }}
     steps:
       # The CI package that every job which runs no build code uses.
-      - &zelium
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-          submodules: true
+      - uses: ./.github/actions/zelium-ci
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
@@ -125,7 +124,7 @@ jobs:
             !inputs.repro && !inputs.cold-link && github.ref == 'refs/heads/main' }}
           WHY_NOT: only x86_64 builds of main that write the cache publish a ThinLTO cache
         run: >-
-          python3 zelium/ci/zelium_ci thinlto plan --schedule --mode "$MODE" --release "$RELEASE"
+          python3 "$ZELIUM_CI/zelium_ci" thinlto plan --schedule --mode "$MODE" --release "$RELEASE"
           --eligible "$ELIGIBLE" --why-not "$WHY_NOT"
           --legacy-job 'Check the ThinLTO cache'
 
@@ -211,10 +210,13 @@ jobs:
     env:
       ZELIUM_PART: "1"
     steps: &sign-manifest
-      - *zelium
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/zelium-ci
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: zelium/tools/reapi-trust-proxy/go.mod
+          go-version-file: ${{ env.ZELIUM_CI_ROOT }}/tools/reapi-trust-proxy/go.mod
           cache: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -223,7 +225,7 @@ jobs:
       - name: Build reapi-trust-proxy
         id: proxy
         run: >-
-          python3 zelium/ci/zelium_ci proxy build
+          python3 "$ZELIUM_CI/zelium_ci" proxy build --zelium-root "$ZELIUM_CI_ROOT"
           --out "$RUNNER_TEMP/zelium-proxy/reapi-trust-proxy" --output sha256 --path-output path
       # Before the attestation: the manifest the build job reported, and one the proxy accepts
       # for the slot. The attestation signs the copy that was checked.
@@ -235,7 +237,7 @@ jobs:
           PROXY: ${{ steps.proxy.outputs.path }}
           PROXY_SHA256: ${{ steps.proxy.outputs.sha256 }}
         run: >-
-          python3 zelium/ci/zelium_ci cache inspect-manifest --manifest manifest/ac.new.zst
+          python3 "$ZELIUM_CI/zelium_ci" cache inspect-manifest --manifest manifest/ac.new.zst
           --expected-sha256 "$SHA256" --slot "$ZELIUM_CACHE_SLOT" --mode "$MODE"
           --proxy "$PROXY" --proxy-sha256 "$PROXY_SHA256"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -254,7 +256,7 @@ jobs:
           ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
           ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
         run: >-
-          python3 zelium/ci/zelium_ci cache publish-manifest --manifest "$MANIFEST"
+          python3 "$ZELIUM_CI/zelium_ci" cache publish-manifest --manifest "$MANIFEST"
           --expected-sha256 "$SHA256" --slot "$ZELIUM_CACHE_SLOT" --mode "$MODE"
           --proxy "$PROXY" --proxy-sha256 "$PROXY_SHA256"
 
@@ -411,14 +413,17 @@ jobs:
     outputs:
       ok: ${{ steps.gate.outputs.ok }}
     steps:
-      - *zelium
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/zelium-ci
       - id: gate
         env:
           RELEASE: ${{ env.RELEASE_BUILD }}
           BASE: ${{ join(needs.*.outputs.thinlto-base, '') }}
           VERDICT: ${{ join(needs.*.outputs.thinlto-verdict, '') }}
         run: >-
-          python3 zelium/ci/zelium_ci thinlto gate --release "$RELEASE"
+          python3 "$ZELIUM_CI/zelium_ci" thinlto gate --release "$RELEASE"
           --base "$BASE" --verdict "$VERDICT"
 
   # SLSA build provenance of the packages, signed with this job's identity (build-parts.yml on
@@ -472,11 +477,14 @@ jobs:
       BASE: ${{ join(needs.*.outputs.thinlto-base, '') }}
       VERDICT: ${{ join(needs.*.outputs.thinlto-verdict, '') }}
     steps:
-      - *zelium
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/zelium-ci
       - name: Decide what to publish
         id: decide
         run: >-
-          python3 zelium/ci/zelium_ci thinlto publish-action --verdict "$VERDICT"
+          python3 "$ZELIUM_CI/zelium_ci" thinlto publish-action --verdict "$VERDICT"
           --archive-sha256 "$ARCHIVE_SHA256" --base "$BASE" --checked "${VERDICT:+true}"
       - name: ThinLTO cache check passed
         if: env.VERDICT == 'identical'
@@ -489,13 +497,13 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: steps.decide.outputs.action != 'none'
         with:
-          go-version-file: zelium/tools/reapi-trust-proxy/go.mod
+          go-version-file: ${{ env.ZELIUM_CI_ROOT }}/tools/reapi-trust-proxy/go.mod
           cache: false
       - name: Build reapi-trust-proxy
         id: proxy
         if: steps.decide.outputs.action != 'none'
         run: >-
-          python3 zelium/ci/zelium_ci proxy build
+          python3 "$ZELIUM_CI/zelium_ci" proxy build --zelium-root "$ZELIUM_CI_ROOT"
           --out "$RUNNER_TEMP/zelium-proxy/reapi-trust-proxy" --output sha256 --path-output path
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: steps.decide.outputs.action == 'publish'
@@ -510,9 +518,9 @@ jobs:
           ARCH: ${{ inputs.arch }}
         run: |
           mv "archive/thinlto-$ARCH.tar.zst" thinlto.tar.zst
-          python3 zelium/ci/zelium_ci artifact verify thinlto.tar.zst \
+          python3 "$ZELIUM_CI/zelium_ci" artifact verify thinlto.tar.zst \
             --expected-sha256 "$ARCHIVE_SHA256"
-          python3 zelium/ci/zelium_ci thinlto check --platform linux \
+          python3 "$ZELIUM_CI/zelium_ci" thinlto check --platform linux \
             thinlto.tar.zst "$ZELIUM_CACHE_SLOT.thinlto"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         if: steps.decide.outputs.action == 'publish'
@@ -529,7 +537,7 @@ jobs:
           ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
           ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
         run: >-
-          python3 zelium/ci/zelium_ci cache reset-file --slot "$ZELIUM_CACHE_SLOT.thinlto"
+          python3 "$ZELIUM_CI/zelium_ci" cache reset-file --slot "$ZELIUM_CACHE_SLOT.thinlto"
           --mode "$MODE" --proxy "$PROXY" --proxy-sha256 "$PROXY_SHA256"
       # The archive replaces the slot's only while the slot holds the one this build restored
       # (anything after a cold link): a build never puts back what a check reset.
@@ -544,7 +552,7 @@ jobs:
           ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
           ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
         run: >-
-          python3 zelium/ci/zelium_ci cache publish-file --file thinlto.tar.zst
+          python3 "$ZELIUM_CI/zelium_ci" cache publish-file --file thinlto.tar.zst
           --expected-sha256 "$ARCHIVE_SHA256" --slot "$ZELIUM_CACHE_SLOT.thinlto"
           --base "$BASE" --mode "$MODE" --proxy "$PROXY" --proxy-sha256 "$PROXY_SHA256"
 
@@ -562,8 +570,11 @@ jobs:
       contents: read
       actions: write
     steps:
-      - *zelium
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/zelium-ci
       - env:
           GH_TOKEN: ${{ github.token }}
           ARCH: ${{ inputs.arch }}
-        run: python3 zelium/ci/zelium_ci artifact delete "build-cache-$ARCH" "docker-image-$ARCH"
+        run: python3 "$ZELIUM_CI/zelium_ci" artifact delete "build-cache-$ARCH" "docker-image-$ARCH"
