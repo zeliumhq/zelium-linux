@@ -62,18 +62,26 @@ jobs:
           go-version-file: zelium/tools/reapi-trust-proxy/go.mod
           cache: false
 
+      # gh attestation verify of every manifest needs GH_TOKEN; the cache's epoch and revoked files
+      # as a build part has them, and the slot of that epoch (`_e<N>`, as build-parts.yml names it).
       - name: Start and stop the remote cache
         id: cache
         env:
-          SLOT: ${{ inputs.slot }}
+          SLOT: >-
+            ${{ format('{0}{1}', inputs.slot,
+            (vars.ZELIUM_CACHE_MIN_EPOCH != '' && vars.ZELIUM_CACHE_MIN_EPOCH != '0') &&
+            format('_e{0}', vars.ZELIUM_CACHE_MIN_EPOCH) || '') }}
           KEY: ${{ inputs.warm-key }}
+          MIN_EPOCH: ${{ vars.ZELIUM_CACHE_MIN_EPOCH || '0' }}
+          GH_TOKEN: ${{ github.token }}
           ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
           ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
           ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
           ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
         run: >-
           python3 zelium/ci/zelium_ci cache run --platform linux --mode read --slot "$SLOT"
-          ${KEY:+--warm-key "$KEY"} --zelium-root zelium -- true
+          ${KEY:+--warm-key "$KEY"} --min-epoch "$MIN_EPOCH"
+          --revoked-file zelium/ci/revoked.txt --zelium-root zelium -- true
 
       - name: Require the cache
         if: steps.cache.outputs.cache-mode != 'read'

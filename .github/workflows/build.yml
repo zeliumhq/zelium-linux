@@ -64,15 +64,18 @@ permissions:
 
 jobs:
   # One call of build-parts.yml (zelium's ci/zelium_ci/chain.py writes it) per architecture, not a
-  # matrix: the release takes each architecture's packages-sha256 output. A release build links
-  # cold where no ThinLTO cache check can vouch for a restored cache: on arm64, without the
-  # cache, and off main, whose builds never check (build-parts.yml's setup job plans the check).
+  # matrix: the release takes each architecture's packages-sha256 and signatures-sha256 outputs.
+  # Each call runs smoke.yml on its packages as soon as they are there (smoke: true), and fails
+  # when the smoke test does. A release build links cold where no ThinLTO cache check can vouch
+  # for a restored cache: on arm64, without the cache, and off main, whose builds never check
+  # (build-parts.yml's setup job plans the check).
   parts_x86_64:
     name: Build x86_64 (chained jobs)
     if: inputs.arch == 'x86_64' || inputs.arch == 'both'
     uses: ./.github/workflows/build-parts.yml
     # Only what build-parts.yml uses. The cache's credentials only reach a build that uses the cache,
-    # and the GPG key only a build that may be released (build-parts.yml gates it further).
+    # and the GPG key only a build that may be released: build-parts.yml hands it to its gpg_sign
+    # job alone, in the environment release, which runs no build code.
     secrets:
       GPG_PRIVATE_KEY: ${{ inputs.do-release && inputs.mode != 'release-check' && secrets.GPG_PRIVATE_KEY || '' }}
       GPG_PASSPHRASE: ${{ inputs.do-release && inputs.mode != 'release-check' && secrets.GPG_PASSPHRASE || '' }}
@@ -82,7 +85,7 @@ jobs:
       ZELIUM_CACHE_CLIENT_KEY: ${{ inputs.use-cache && inputs.zelium-ref == '' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
     # The most any of its jobs gets: build-parts.yml grants id-token and attestations: write only to
     # its jobs that run no build code (cache_part_N, thinlto, attest), actions: write only to its
-    # cleanup job and actions: read to its setup job; the build jobs get contents and
+    # cleanup job and actions: read to its setup and smoke jobs; the build jobs get contents and
     # attestations: read.
     permissions:
       contents: read
@@ -102,13 +105,15 @@ jobs:
             (!inputs.use-cache || github.ref != 'refs/heads/main')) }}
       release-check: ${{ inputs.mode == 'release-check' }}
       repro: ${{ inputs.repro }}
+      smoke: true
 
   parts_arm64:
     name: Build arm64 (chained jobs)
     if: inputs.arch == 'arm64' || inputs.arch == 'both'
     uses: ./.github/workflows/build-parts.yml
     # Only what build-parts.yml uses. The cache's credentials only reach a build that uses the cache,
-    # and the GPG key only a build that may be released (build-parts.yml gates it further).
+    # and the GPG key only a build that may be released: build-parts.yml hands it to its gpg_sign
+    # job alone, in the environment release, which runs no build code.
     secrets:
       GPG_PRIVATE_KEY: ${{ inputs.do-release && inputs.mode != 'release-check' && secrets.GPG_PRIVATE_KEY || '' }}
       GPG_PASSPHRASE: ${{ inputs.do-release && inputs.mode != 'release-check' && secrets.GPG_PASSPHRASE || '' }}
@@ -118,7 +123,7 @@ jobs:
       ZELIUM_CACHE_CLIENT_KEY: ${{ inputs.use-cache && inputs.zelium-ref == '' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
     # The most any of its jobs gets: build-parts.yml grants id-token and attestations: write only to
     # its jobs that run no build code (cache_part_N, thinlto, attest), actions: write only to its
-    # cleanup job and actions: read to its setup job; the build jobs get contents and
+    # cleanup job and actions: read to its setup and smoke jobs; the build jobs get contents and
     # attestations: read.
     permissions:
       contents: read
@@ -137,25 +142,7 @@ jobs:
         ${{ inputs.repro || inputs.do-release || inputs.mode == 'release-check' }}
       release-check: ${{ inputs.mode == 'release-check' }}
       repro: ${{ inputs.repro }}
-
-  # The packages start and work on a GitHub-hosted runner (smoke.yml): the .deb installed, the
-  # tarball and the AppImage, each headless with its sandbox. Nothing is released without it.
-  smoke:
-    name: Smoke test
-    needs: [parts_x86_64, parts_arm64]
-    if: >-
-      ${{ !cancelled() && contains(needs.*.result, 'success') &&
-      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
-    strategy:
-      matrix:
-        arch: ${{ fromJSON(inputs.arch == 'both' && '["x86_64","arm64"]' || format('["{0}"]', inputs.arch)) }}
-      fail-fast: false
-    uses: ./.github/workflows/smoke.yml
-    permissions:
-      contents: read
-      actions: read
-    with:
-      arch: ${{ matrix.arch }}
+      smoke: true
 
   # At the start, while this commit is main's newest: a ref on it that lets the release job tag
   # it with the run's token even after main's workflows changed (zelium's `release anchor`).
@@ -181,14 +168,16 @@ jobs:
 
   # The release gate (zelium's `release verify-packages`, .github/scripts/release.sh) of a release
   # check: the exact files of every architecture built, each the one its package job reported,
-  # each with build-parts.yml's provenance from this run. Nothing is published.
+  # each with build-parts.yml's provenance from this run, once every architecture's packages
+  # passed their smoke test (in build-parts.yml). Nothing is signed or published, and the job
+  # is in no environment.
   release_check:
     name: Check the release
-    needs: [parts_x86_64, parts_arm64, smoke]
+    needs: [parts_x86_64, parts_arm64]
     if: >-
       ${{ !cancelled() && inputs.mode == 'release-check' && inputs.zelium-ref == '' && !inputs.repro
-      && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-      && needs.smoke.result == 'success' }}
+      && contains(needs.*.result, 'success')
+      && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -209,16 +198,20 @@ jobs:
           signed: "false"
           publish: "false"
 
-  # The same gate, then the release: only once the smoke test of every architecture passed.
+  # The same gate, then the release: only once the smoke test of every architecture passed and
+  # its tarball was signed (gpg_sign in build-parts.yml), whose signatures it checks against the
+  # digests the signing jobs reported. In the environment release, which allows main only; it
+  # reads none of its secrets.
   release:
     name: Create release
-    needs: [parts_x86_64, parts_arm64, smoke]
+    needs: [parts_x86_64, parts_arm64]
     if: >-
       ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.do-release && inputs.mode != 'release-check' && inputs.zelium-ref == '' && !inputs.repro
-      && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-      && needs.smoke.result == 'success' }}
+      && contains(needs.*.result, 'success')
+      && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    environment: release
     permissions:
       contents: write
       # gh attestation verify of every file before it is published
@@ -240,7 +233,10 @@ jobs:
           producer-sums: >-
             ${{ needs.parts_x86_64.outputs.packages-sha256 }}
             ${{ needs.parts_arm64.outputs.packages-sha256 }}
-          signed: ${{ secrets.GPG_PRIVATE_KEY != '' }}
+          signed: "true"
+          signatures-sha256: >-
+            x86_64=${{ needs.parts_x86_64.outputs.signatures-sha256 }}
+            arm64=${{ needs.parts_arm64.outputs.signatures-sha256 }}
           publish: "true"
           prerelease: ${{ inputs.prerelease }}
 

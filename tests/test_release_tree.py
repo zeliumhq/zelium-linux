@@ -36,7 +36,8 @@ class ReleaseTreeTest(unittest.TestCase):
         self.out = self.build / 'src/out/Default'
         self.out.mkdir(parents=True)
         self.env = dict(os.environ, ARCH='x86_64', RELEASE_BUILD='true', BUILD_STATUS='completed')
-        self.env.pop('RELINK', None)
+        for name in ('RELINK', 'KEEP_TREE', 'ZELIUM_CLEANUP_SKIP_GIB'):
+            self.env.pop(name, None)
         self.obj = self.out / 'obj/main.o'
         self.obj.parent.mkdir()
         self.obj.write_bytes(b'object')
@@ -118,6 +119,26 @@ class ReleaseTreeTest(unittest.TestCase):
                 self.assertEqual(self.obj.stat().st_mtime_ns, 1234567890123456789)
                 self.env = original
 
+    def test_keep_tree_leaves_the_tree_for_the_comparison(self):
+        # The part that compares its own link links again in the tree it just packed.
+        self.inputs()
+        for overrides, kept in (({'RELEASE_BUILD': 'false'}, False),
+                                ({'RELEASE_BUILD': 'false', 'KEEP_TREE': 'true'}, True),
+                                ({'KEEP_TREE': 'true'}, True)):
+            with self.subTest(overrides=overrides):
+                original = self.env
+                self.env = dict(original, **overrides)
+                archive = self.root / 'tree-out/build-cache-x86_64.tar.zst'
+                self.run_script('export', args=[str(archive)])
+                self.assertTrue(archive.is_file())
+                self.assertEqual(self.obj.exists(), kept)
+                self.assertEqual((self.out / 'zelium').exists(), kept)
+                self.env = original
+                if not kept:
+                    shutil.rmtree(self.build, ignore_errors=True)
+                    self.run_script('import', args=[str(archive)])
+                archive.unlink(missing_ok=True)
+
     def test_missing_runtime_file(self):
         self.inputs()
         (self.out / 'resources.pak').unlink()
@@ -144,10 +165,16 @@ class ReleaseTreeTest(unittest.TestCase):
             command = tools / name
             command.write_text('#!/usr/bin/env bash\n' + body + '\n')
             command.chmod(0o755)
-        for release, gib, clean in [('true', 72, False), ('true', 71, True), ('false', 100, True)]:
-            with self.subTest(release=release, gib=gib):
+        for release, skip, gib, clean in [
+                ('true', None, 72, False), ('true', None, 71, True), ('false', None, 100, True),
+                # The ThinLTO cache check's fresh runner, and a malformed value.
+                ('false', '72', 72, False), ('false', '72', 71, True), ('true', '72x', 100, True),
+                ('true', '0', 100, True)]:
+            with self.subTest(release=release, skip=skip, gib=gib):
                 env = dict(self.env, FREE=str(gib * 1024 ** 2), RELEASE_BUILD=release,
                            PATH=f"{tools}:{os.environ['PATH']}")
+                if skip is not None:
+                    env['ZELIUM_CLEANUP_SKIP_GIB'] = skip
                 subprocess.run(['bash', ROOT / '.github/scripts/cleanup.sh'], cwd=self.root,
                                env=env, check=True, capture_output=True)
                 marker = self.root / 'cleaned'

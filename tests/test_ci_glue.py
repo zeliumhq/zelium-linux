@@ -16,16 +16,38 @@ ROOT = Path(__file__).resolve().parents[1]
 ACTIONS = ROOT / '.github/actions'
 WORKFLOWS = ROOT / '.github/workflows'
 
-# What chain.py's Linux chain passes to and reads from the composite actions (its docstring).
-CONTRACT = {
-    'build': ({'step', 'part', 'final', 'tree-sha256', 'thinlto-check', 'manifest-artifact',
-               'cache', 'cache-slot', 'cache-endpoint', 'cache-ca-cert', 'cache-client-cert',
-               'cache-client-key', 'pgo'},
-              {'status', 'tree-sha256', 'manifest-sha256', 'thinlto-sha256', 'thinlto-base',
-               'thinlto-verdict'}),
-    'thinlto-check': ({'tree-sha256'}, {'verdict'}),
-    'package': ({'tree-sha256', 'gpg-private-key', 'gpg-passphrase'}, {'version', 'checksums'}),
-}
+# The composite actions that chain.py's Linux chain calls with an id (build-parts.yml).
+CHAIN_ACTIONS = {'build', 'thinlto-check', 'package'}
+
+
+def chain_contract(text):
+    """{action: (with keys, outputs read)} of the local actions that build-parts.yml calls with an
+    id, read per job: a job reads steps.<id>.outputs.<name> of its own steps only."""
+    contract = {}
+    jobs = re.split(r'^  [a-z0-9_]+:\n', text.split('\njobs:\n', 1)[1], flags=re.M)
+    for job in jobs:
+        lines = job.splitlines()
+        for i, line in enumerate(lines):
+            match = re.match(r'^( *)- uses: \./\.github/actions/([a-z0-9-]+)$', line)
+            if not match:
+                continue
+            indent, name = len(match[1]) + 2, match[2]
+            step = []
+            for later in lines[i + 1:]:
+                if later.strip() and len(later) - len(later.lstrip()) < indent:
+                    break
+                step.append(later)
+            body = '\n'.join(step)
+            step_id = re.search(rf'^ {{{indent}}}id: ([a-z0-9-]+)$', body, re.M)
+            if not step_id:
+                continue
+            keys = set(re.findall(rf'^ {{{indent + 2}}}([a-z0-9-]+):', body.split(
+                f'\n{" " * indent}with:\n', 1)[-1], re.M)) if 'with:' in body else set()
+            reads = set(re.findall(rf'steps\.{step_id[1]}\.outputs\.([a-z0-9-]+)', job))
+            inputs, outputs = contract.setdefault(name, (set(), set()))
+            inputs |= keys
+            outputs |= reads
+    return contract
 
 
 def ci_package():
@@ -44,11 +66,51 @@ def section_keys(text, section):
 
 class CompositeContractTest(unittest.TestCase):
     def test_actions_take_and_give_what_the_chain_uses(self):
-        for name, (inputs, outputs) in CONTRACT.items():
+        contract = chain_contract((WORKFLOWS / 'build-parts.yml').read_text())
+        self.assertEqual(set(contract), CHAIN_ACTIONS)
+        self.assertLessEqual({'in-part-check', 'cache-min-epoch', 'cache-warm-key',
+                              'thinlto-base-in'}, contract['build'][0])
+        self.assertIn('thinlto-base-out', contract['build'][1])
+        for name, (inputs, outputs) in contract.items():
             with self.subTest(action=name):
                 text = (ACTIONS / name / 'action.yml').read_text()
                 self.assertLessEqual(inputs, section_keys(text, 'inputs'))
                 self.assertLessEqual(outputs, section_keys(text, 'outputs'))
+
+    def test_packaging_gets_no_signing_key(self):
+        text = (ACTIONS / 'package/action.yml').read_text()
+        self.assertFalse({name for name in section_keys(text, 'inputs') if 'gpg' in name})
+        self.assertIn('env -u GPG_PRIVATE_KEY -u GPG_PASSPHRASE bash ./package/docker-package.sh',
+                      text)
+        self.assertNotIn('.asc', text)
+        self.assertNotIn('GPG_PRIVATE_KEY', (WORKFLOWS / 'repackage.yml').read_text().split(
+            '\n  gpg_sign:\n', 1)[0])
+
+    def test_cache_run_verifies_with_a_token_epoch_and_revocations(self):
+        # cache run verifies the cache's attestations with gh, which needs GH_TOKEN (it keeps the
+        # token from the build), and turns down files of an older epoch and revoked ones.
+        for path in (ACTIONS / 'build/action.yml', WORKFLOWS / 'warm-helium-shard.yml',
+                     WORKFLOWS / 'cache-check.yml'):
+            with self.subTest(path=path.name):
+                steps = re.split(r'\n *- (?=name:|uses:|id:)', path.read_text())
+                step = [s for s in steps if re.search(r'zelium_ci"? cache run ', s)
+                        and '--mode off' not in s]
+                self.assertEqual(len(step), 1)
+                self.assertRegex(step[0], r'\n *GH_TOKEN: \$\{\{ github\.token \}\}\n')
+                self.assertIn('--min-epoch "$', step[0])
+                self.assertRegex(step[0], r'--revoked-file "?[$A-Za-z_{}/]*revoked\.txt')
+
+    def test_every_part_checks_the_tree_it_was_handed(self):
+        # The first part too: the prepare job reports its tree's digest like every part.
+        text = (ACTIONS / 'build/action.yml').read_text()
+        step = text.split('- name: Check the build tree\n', 1)[1].split('\n    - name:', 1)[0]
+        self.assertIn("if: inputs.step != 'prepare'", step)
+        self.assertNotRegex(step, r'PART.*(==|=) *"?1')
+        self.assertIn('--expected-sha256 "$TREE_SHA256"', step)
+        parts = (WORKFLOWS / 'build-parts.yml').read_text()
+        prep = parts.split('\n  prep:\n', 1)[1].split('\n  build_part_1:\n', 1)[0]
+        self.assertIn('tree-sha256: ${{ steps.build.outputs.tree-sha256 }}', prep)
+        self.assertIn('needs: [setup, prep]', parts.split('\n  build_part_1:\n', 1)[1])
 
     def test_trees_are_checked_before_they_are_unpacked(self):
         for name in ('build', 'thinlto-check', 'package'):
@@ -153,8 +215,10 @@ class ReleaseGateTest(unittest.TestCase):
         tag = INFO['ZELIUM_VERSION']
         for arch, deb in (('x86_64', 'amd64'), ('arm64', 'arm64')):
             info = dict(INFO, TARGET_CPU='x64' if arch == 'x86_64' else 'arm64')
-            (self.info / f'zelium-{tag}-{arch}.env').write_text(
-                ''.join(f'{key}={value}\n' for key, value in info.items()))
+            text = ''.join(f'{key}={value}\n' for key, value in info.items())
+            (self.info / f'zelium-{tag}-{arch}.env').write_text(text)
+            # The package job's checksums name its release info too.
+            self.sums.append(f'{hashlib.sha256(text.encode()).hexdigest()}  zelium-{tag}-{arch}.env')
             stem = f'zelium-{tag}-{arch}'
             for name in (f'{stem}.AppImage', f'{stem}.AppImage.zsync', f'{stem}_linux.tar.xz',
                          f'zelium-bin_0.23.0.1.2_{deb}.deb'):
@@ -185,14 +249,32 @@ class ReleaseGateTest(unittest.TestCase):
     def calls(self, log):
         return [json.loads(line) for line in log.read_text().splitlines()]
 
+    def sign(self, arches=('x86_64', 'arm64')):
+        """The gpg_sign jobs' artifacts and outputs: SIGNATURES_DIR and SIGNATURES_SHA256"""
+        signatures = self.tmp / 'signatures'
+        entries = []
+        for arch in arches:
+            name = f'zelium-{INFO["ZELIUM_VERSION"]}-{arch}_linux.tar.xz.asc'
+            directory = signatures / f'zelium-signatures-{arch}'
+            directory.mkdir(parents=True)
+            (directory / name).write_bytes(f'signature of {arch}'.encode())
+            manifest = f'{hashlib.sha256(f"signature of {arch}".encode()).hexdigest()}  {name}\n'
+            entries.append(f'{arch}={hashlib.sha256(manifest.encode()).hexdigest()}')
+        return {'SIGNATURES_DIR': str(signatures), 'SIGNATURES_SHA256': ' '.join(entries)}
+
     def test_check_runs_the_gate_and_publishes_nothing(self):
         log = self.stub()
         outcome = self.release()
         self.assertEqual(outcome.returncode, 0, outcome.stderr)
         calls = self.calls(log)
         self.assertEqual([call[:2] for call in calls],
-                         [['release', 'tag'], ['release', 'verify-packages']])
-        gate = calls[1]
+                         [['artifact', 'verify-set'], ['release', 'tag'],
+                          ['release', 'verify-packages']])
+        info = calls[0]
+        self.assertEqual(info[info.index('--dir') + 1], str(self.info))
+        self.assertIn('--manifest', info)
+        self.assertNotIn('--expected-sha256', info)
+        gate = calls[2]
         for flag, value in (('--platform', 'linux'), ('--tag', INFO['ZELIUM_VERSION']),
                             ('--producer-sums', str(self.producer)),
                             ('--signer-workflow', 'build-parts.yml'), ('--run-id', '42'),
@@ -204,14 +286,25 @@ class ReleaseGateTest(unittest.TestCase):
 
     def test_release_signs_and_publishes_after_the_gate(self):
         log = self.stub()
-        outcome = self.release(PUBLISH='true', SIGNED='true', PRERELEASE='false')
+        signatures = self.sign()
+        outcome = self.release(PUBLISH='true', SIGNED='true', PRERELEASE='false', **signatures)
         self.assertEqual(outcome.returncode, 0, outcome.stderr)
         calls = self.calls(log)
         self.assertEqual([call[:2] for call in calls],
-                         [['release', 'tag'], ['release', 'verify-packages'],
-                          ['release', 'notes'], ['release', 'publish']])
-        self.assertIn('--signed', calls[1])
-        publish = calls[3]
+                         [['artifact', 'verify-set'], ['release', 'tag'],
+                          ['artifact', 'verify-set'], ['artifact', 'verify-set'],
+                          ['release', 'verify-packages'], ['release', 'notes'],
+                          ['release', 'publish']])
+        for call, entry in zip(calls[2:4], signatures['SIGNATURES_SHA256'].split()):
+            arch, digest = entry.split('=')
+            self.assertEqual(call[call.index('--dir') + 1],
+                             f'{signatures["SIGNATURES_DIR"]}/zelium-signatures-{arch}')
+            self.assertEqual(call[call.index('--expected-sha256') + 1], digest)
+        self.assertIn('--signed', calls[4])
+        for arch in ('x86_64', 'arm64'):
+            self.assertTrue((self.files / f'zelium-{INFO["ZELIUM_VERSION"]}-{arch}'
+                                          '_linux.tar.xz.asc').is_file())
+        publish = calls[6]
         self.assertIn(str(self.tmp / 'SHA256SUMS'), publish)
         self.assertEqual(publish[publish.index('--anchor-run-id') + 1], '42')
         self.assertEqual(publish[publish.index('--prerelease') + 1], 'false')
@@ -240,6 +333,25 @@ class ReleaseGateTest(unittest.TestCase):
         self.assertEqual(outcome.returncode, 1, outcome.stderr)
         self.assertIn('is not the file its producer job reported', outcome.stdout + outcome.stderr)
 
+    def test_release_info_must_be_what_the_package_jobs_reported(self):
+        self.stub()
+        self.producer.write_text(''.join(f'{line}\n' for line in self.sums
+                                         if not line.endswith('.env')))
+        outcome = self.release()
+        self.assertEqual(outcome.returncode, 1, outcome.stderr)
+        self.assertIn('name no release info file', outcome.stdout)
+
+    def test_gate_refuses_a_swapped_release_info(self):
+        ci = ci_package()
+        if ci is None:
+            self.skipTest("zelium's CI package is not checked out (ZELIUM_CI)")
+        self.env['ZELIUM_CI'] = ci
+        info = self.info / f'zelium-{INFO["ZELIUM_VERSION"]}-arm64.env'
+        info.write_text(info.read_text().replace('ZELIUM_PINNED=true', 'ZELIUM_PINNED=false'))
+        outcome = self.release()
+        self.assertEqual(outcome.returncode, 1, outcome.stderr)
+        self.assertIn('are not the ones the package jobs reported', outcome.stdout)
+
     def test_gate_wants_the_signatures_of_a_signed_release(self):
         ci = ci_package()
         if ci is None:
@@ -247,7 +359,25 @@ class ReleaseGateTest(unittest.TestCase):
         self.env['ZELIUM_CI'] = ci
         outcome = self.release(SIGNED='true')
         self.assertEqual(outcome.returncode, 1, outcome.stderr)
-        self.assertIn('_linux.tar.xz.asc', outcome.stdout + outcome.stderr)
+        self.assertIn('no signatures-sha256 for x86_64', outcome.stdout)
+        signatures = self.sign(arches=('x86_64',))
+        outcome = self.release(SIGNED='true', **signatures)
+        self.assertEqual(outcome.returncode, 1, outcome.stderr)
+        self.assertIn('no signatures-sha256 for arm64', outcome.stdout)
+
+    def test_gate_takes_only_the_reported_signatures(self):
+        ci = ci_package()
+        if ci is None:
+            self.skipTest("zelium's CI package is not checked out (ZELIUM_CI)")
+        self.env['ZELIUM_CI'] = ci
+        signatures = self.sign()
+        extra = Path(signatures['SIGNATURES_DIR']) / 'zelium-signatures-arm64/extra.asc'
+        extra.write_bytes(b'not signed by gpg_sign')
+        outcome = self.release(SIGNED='true', **signatures)
+        self.assertEqual(outcome.returncode, 1, outcome.stderr)
+        self.assertIn('zelium-signatures-arm64 is not the set its signing job reported',
+                      outcome.stdout)
+        self.assertFalse(list(self.files.glob('*arm64*.asc')))
 
 
 class WorkflowTest(unittest.TestCase):
@@ -259,7 +389,64 @@ class WorkflowTest(unittest.TestCase):
                 self.assertIn('needs.parts_x86_64.outputs.packages-sha256', body)
                 self.assertIn('needs.parts_arm64.outputs.packages-sha256', body)
                 self.assertIn('uses: ./.github/actions/release', body)
-        self.assertNotIn('matrix.arch', text.split('\n  smoke:\n', 1)[0])
+        self.assertNotIn('matrix.arch', text)
+
+    def test_releases_are_signed_smoke_tested_and_in_the_release_environment(self):
+        text = (WORKFLOWS / 'build.yml').read_text()
+        self.assertNotIn('\n  smoke:\n', text)
+        for arch in ('x86_64', 'arm64'):
+            body = text.split(f'\n  parts_{arch}:\n', 1)[1].split('\n  # ', 1)[0]
+            with self.subTest(job=f'parts_{arch}'):
+                self.assertIn('\n      smoke: true\n', body)
+        release = text.split('\n  release:\n', 1)[1].split('\n  # ', 1)[0]
+        self.assertIn('\n    environment: release\n', release)
+        self.assertIn('signed: "true"', release)
+        for arch in ('x86_64', 'arm64'):
+            self.assertIn(f'{arch}=${{{{ needs.parts_{arch}.outputs.signatures-sha256 }}}}',
+                          release)
+        check = text.split('\n  release_check:\n', 1)[1].split('\n  # ', 1)[0]
+        self.assertNotIn('environment:', check)
+        self.assertIn('signed: "false"', check)
+
+    def test_repackaged_releases_are_signed_on_main_only(self):
+        text = (WORKFLOWS / 'repackage.yml').read_text()
+        jobs = {name: text.split(f'\n  {name}:\n', 1)[1].split('\n  # ', 1)[0]
+                for name in ('gpg_sign', 'anchor', 'release')}
+        for name, body in jobs.items():
+            with self.subTest(job=name):
+                self.assertIn("github.ref == 'refs/heads/main'", body)
+        for name in ('gpg_sign', 'release'):
+            self.assertIn('\n    environment: release\n', jobs[name])
+        self.assertIn('signed: "true"', jobs['release'])
+        self.assertIn('needs.gpg_sign.outputs.signatures-sha256', jobs['release'])
+
+    def test_builder_image_is_pinned_and_verified(self):
+        # Every buildx builder runs a buildkit pinned to its digest.
+        paths = list(WORKFLOWS.glob('*.yml')) + list(ACTIONS.glob('*/action.yml'))
+        for path in paths:
+            text = path.read_text()
+            for match in re.finditer(r'uses: docker/setup-buildx-action@.*\n((?: {6,}.*\n)*)',
+                                     text):
+                with self.subTest(path=path.name):
+                    self.assertRegex(match[1], r'driver-opts: image=moby/buildkit:v[0-9.]+'
+                                               r'@sha256:[0-9a-f]{64}\n')
+        # A published image is used only for the Dockerfile it was built from, once builder-image.yml
+        # on main is found to have attested it.
+        lines = [line.split('#', 1)[0].strip()
+                 for line in (ROOT / 'docker/builder-image.digest').read_text().splitlines()]
+        lines = [line for line in lines if line]
+        self.assertLessEqual(len(lines), 1)
+        for line in lines:
+            self.assertRegex(line, r'^sha256:[0-9a-f]{64} +[0-9a-f]{64}$')
+        text = (ACTIONS / 'builder-image/action.yml').read_text()
+        verify = text.index('gh attestation verify')
+        self.assertLess(verify, text.index('docker pull'))
+        for flag in ('--cert-identity https://github.com/zeliumhq/zelium-linux/.github/workflows/'
+                     'builder-image.yml@refs/heads/main', '--source-ref refs/heads/main',
+                     '--deny-self-hosted-runners'):
+            self.assertIn(flag, text)
+        self.assertIn('sha256sum docker/build.Dockerfile', text)
+        self.assertNotIn('COPY', (ROOT / 'docker/build.Dockerfile').read_text())
 
     def test_chain_is_up_to_date(self):
         ci = ci_package()

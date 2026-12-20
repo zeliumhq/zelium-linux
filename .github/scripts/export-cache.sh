@@ -18,6 +18,8 @@
 # By default tar deletes each file once it is packed: nothing reads the tree after this (the runner is
 # discarded), and the disk then never has to hold
 # the whole tree and its tarball (several GB more each part) at once, next to the swapfile.
+# KEEP_TREE=true keeps it: the part that completed the build links again in it afterwards, to
+# compare its link with one without the ThinLTO cache (.github/actions/build, in-part-check).
 set -euxo pipefail
 
 _base_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && cd ../.. && pwd)"
@@ -72,6 +74,11 @@ if [ "${RELEASE_BUILD:-}" = true ] && [ "${RELINK:-}" != true ]; then
         # source files while tar is walking the tree. The runner is disposable.
         options=()
     fi
+fi
+
+# The part links again in the tree once it is handed on (it checked the disk has the room).
+if [ "${KEEP_TREE:-}" = true ]; then
+    options=()
 fi
 
 df -h .

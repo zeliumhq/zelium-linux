@@ -1,9 +1,10 @@
 name: Package zelium
 description: >-
-  Packages the built tree as an AppImage, a .tar.xz and a .deb, signs them when a GPG key is
-  given and uploads them as artifacts. It signs no provenance: build-parts.yml's attest job does,
-  from the checksums output, in a job that never sees the build tree. The tree is checked against
-  the digest its producer reported before anything unpacks or signs it
+  Packages the built tree as an AppImage, a .tar.xz and a .deb and uploads them as artifacts. It
+  signs nothing and gets no key: build-parts.yml's gpg_sign job signs the tarball (from its
+  artifact zelium-<version>-<arch>-linux, which holds the tarball alone) and its attest job the
+  provenance, from the checksums output, in jobs that never see the build tree. The tree is
+  checked against the digest its producer reported before anything unpacks it
 
 inputs:
   tree-sha256:
@@ -32,14 +33,6 @@ inputs:
     description: "A token with actions: read on this repository, for run-id"
     required: false
     default: ""
-  gpg-private-key:
-    description: "ASCII-armored GPG private key; without it nothing is signed"
-    required: false
-    default: ""
-  gpg-passphrase:
-    description: "Passphrase of the GPG key, if it has one"
-    required: false
-    default: ""
 
 outputs:
   version:
@@ -47,18 +40,22 @@ outputs:
     value: ${{ steps.info.outputs.version }}
   checksums:
     description: >-
-      sha256sum lines (digest, two spaces, file name) of the AppImage, .zsync, tarball, symbols
-      and .deb, for actions/attest-build-provenance's subject-checksums
+      sha256sum lines (digest, two spaces, file name) of the AppImage, .zsync, tarball, symbols,
+      .deb and release info (zelium-<version>-<arch>.env), for actions/attest-build-provenance's
+      subject-checksums and for the release, which checks every file it reads against them
     value: ${{ steps.checksums.outputs.checksums }}
 
 runs:
   using: composite
   steps:
-    # Docker Hub, where the buildkit image comes from, refuses a pull now and then.
+    # Docker Hub, where the buildkit image comes from (pinned to its digest), refuses a pull now
+    # and then.
     - name: Set up Docker Buildx
       id: buildx
       continue-on-error: true
       uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      with:
+        driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
     - name: Wait a minute
       if: steps.buildx.outcome != 'success'
@@ -70,6 +67,8 @@ runs:
     - name: Set up Docker Buildx again
       if: steps.buildx.outcome != 'success'
       uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      with:
+        driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
     - name: Load zelium's CI package
       uses: ./.github/actions/zelium-ci
@@ -133,17 +132,12 @@ runs:
           "${RUNNER_TEMP}/zelium-tree-in/build-cache-${ARCH}.tar.zst"
         rm -rf "${RUNNER_TEMP}/zelium-tree-in"
 
+    # Without a key, whatever the job's environment holds: the packaging container signs nothing.
     - name: Package with Docker
       shell: bash
       env:
-        GPG_PRIVATE_KEY: ${{ inputs.gpg-private-key }}
-        GPG_PASSPHRASE: ${{ inputs.gpg-passphrase }}
         MAKE_DEB: 1
-      run: |
-        if [ -z "$GPG_PRIVATE_KEY" ]; then
-          echo "::notice title=Unsigned build::GPG_PRIVATE_KEY is not set, so the AppImage and the tarball are not signed"
-        fi
-        bash ./package/docker-package.sh
+      run: env -u GPG_PRIVATE_KEY -u GPG_PASSPHRASE bash ./package/docker-package.sh
 
     # build/release.env comes out of the build container with the tree: it is read as data
     # (scripts/release-env.sh), never run, and written back out in its strict form.
@@ -161,6 +155,8 @@ runs:
         write_release_env > "build/release/zelium-${ZELIUM_VERSION}-${ARCH}.env"
         ls -la build/release
 
+    # Of every file this job hands on, the release info included: the release reads it only
+    # once it is the file this job reported.
     - name: Checksums for the provenance
       id: checksums
       shell: bash
@@ -169,7 +165,8 @@ runs:
       run: |
         cd build/release
         files=("zelium-${VERSION}-${ARCH}.AppImage" "zelium-${VERSION}-${ARCH}.AppImage.zsync"
-               "zelium-${VERSION}-${ARCH}_linux.tar.xz" "zelium-${VERSION}-${ARCH}_symbols.zip")
+               "zelium-${VERSION}-${ARCH}_linux.tar.xz" "zelium-${VERSION}-${ARCH}_symbols.zip"
+               "zelium-${VERSION}-${ARCH}.env")
         shopt -s nullglob
         debs=(zelium-bin_*.deb)
         if [ ${#debs[@]} -eq 0 ]; then
@@ -199,13 +196,12 @@ runs:
         compression-level: 0
         retention-days: 14
 
+    # The tarball alone: gpg_sign signs exactly the files of this artifact.
     - name: Upload tar.xz artifact
       uses: ./.github/actions/upload-artifact
       with:
         name: zelium-${{ steps.info.outputs.version }}-${{ env.ARCH }}-linux
-        path: |
-          build/release/zelium-${{ steps.info.outputs.version }}-${{ env.ARCH }}_linux.tar.xz
-          build/release/zelium-${{ steps.info.outputs.version }}-${{ env.ARCH }}_linux.tar.xz.asc
+        path: build/release/zelium-${{ steps.info.outputs.version }}-${{ env.ARCH }}_linux.tar.xz
         compression-level: 0
         retention-days: 14
 

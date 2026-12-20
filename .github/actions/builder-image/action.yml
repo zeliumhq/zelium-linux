@@ -1,14 +1,19 @@
 name: Build the builder image
 description: >-
-  Builds docker/build.Dockerfile (zelium-builder:trixie-slim) with the GitHub Actions cache (a
-  release without it), and sets up Buildx and builds once more after a minute when that fails:
-  Docker Hub (where the buildkit and Debian images come from) refuses a pull now and then.
+  The builder image (zelium-builder:trixie-slim). When docker/builder-image.digest names an image
+  that builder-image.yml published to ghcr.io/zeliumhq/zelium-linux-builder for the current
+  docker/build.Dockerfile, it is pulled by that digest once gh attestation verify finds
+  builder-image.yml on main attested it, from a GitHub-hosted runner. Otherwise docker/build.Dockerfile
+  is built here, with the GitHub Actions cache (a release without it), by a buildkit pinned to its
+  digest; Buildx is set up and the image built once more after a minute when that fails, as Docker
+  Hub (where the Debian image comes from) refuses a pull now and then.
 
 inputs:
   no-cache:
     description: >-
       'true' builds every layer from scratch, without reading or writing the GitHub Actions cache
-      (release builds); otherwise cached layers are reused and updated ones saved
+      (release builds); otherwise cached layers are reused and updated ones saved. A published
+      image needs neither
     required: false
     default: "false"
   outputs:
@@ -21,14 +26,91 @@ inputs:
 runs:
   using: composite
   steps:
+    # docker/builder-image.digest: '#' comments, and one line `sha256:<image> <SHA-256 of
+    # docker/build.Dockerfile>` once builder-image.yml published an image. An image of another
+    # Dockerfile is not used: the tree would be built in an image other than the one it says.
+    - name: Find a published builder image
+      id: published
+      shell: bash
+      run: |
+        file=docker/builder-image.digest
+        line=''
+        if [ -f "$file" ] && [ ! -L "$file" ]; then
+          line="$(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$file")"
+        fi
+        if [ -z "$line" ]; then
+          echo "No published builder image (${file}): building docker/build.Dockerfile"
+          exit 0
+        fi
+        if ! [[ "$line" =~ ^(sha256:[0-9a-f]{64})\ +([0-9a-f]{64})$ ]]; then
+          echo "::error::${file} is not one line 'sha256:<image digest> <Dockerfile SHA-256>'"
+          exit 1
+        fi
+        digest="${BASH_REMATCH[1]}"
+        dockerfile="$(sha256sum docker/build.Dockerfile | cut -d ' ' -f 1)"
+        if [ "${BASH_REMATCH[2]}" != "$dockerfile" ]; then
+          echo "::warning::${file} names an image of another docker/build.Dockerfile; building it here"
+          exit 0
+        fi
+        echo "image=ghcr.io/zeliumhq/zelium-linux-builder@${digest}" >> "$GITHUB_OUTPUT"
+
+    # Before the image is used: builder-image.yml on main signed it, on a GitHub-hosted runner.
+    - name: Check the published builder image
+      if: steps.published.outputs.image != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        IMAGE: ${{ steps.published.outputs.image }}
+      run: |
+        for attempt in 1 2 3; do
+          if gh attestation verify "oci://${IMAGE}" --repo zeliumhq/zelium-linux \
+              --cert-identity https://github.com/zeliumhq/zelium-linux/.github/workflows/builder-image.yml@refs/heads/main \
+              --source-ref refs/heads/main --deny-self-hosted-runners; then
+            exit 0
+          fi
+          if [ "$attempt" -lt 3 ]; then
+            echo "::warning::gh attestation verify of ${IMAGE} failed (attempt ${attempt} of 3)"
+            sleep $((attempt * 30))
+          fi
+        done
+        echo "::error::${IMAGE} is not attested by builder-image.yml on main"
+        exit 1
+
+    - name: Pull the published builder image
+      if: steps.published.outputs.image != ''
+      shell: bash
+      env:
+        IMAGE: ${{ steps.published.outputs.image }}
+        OUTPUTS: ${{ inputs.outputs }}
+      run: |
+        for attempt in 1 2 3; do
+          if docker pull "$IMAGE"; then
+            break
+          fi
+          if [ "$attempt" -eq 3 ]; then
+            echo "::error::could not pull ${IMAGE}"
+            exit 1
+          fi
+          sleep $((attempt * 30))
+        done
+        docker tag "$IMAGE" zelium-builder:trixie-slim
+        case "$OUTPUTS" in
+          type=docker) ;;
+          type=docker,dest=*) docker save -o "${OUTPUTS#type=docker,dest=}" zelium-builder:trixie-slim ;;
+          *) echo "::error::outputs '${OUTPUTS}' is not type=docker[,dest=FILE]"; exit 1 ;;
+        esac
+
     - name: Set up Docker Buildx
       id: buildx
+      if: steps.published.outputs.image == ''
       continue-on-error: true
       uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      with:
+        driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
     - name: Build and cache Docker image
       id: image
-      if: steps.buildx.outcome == 'success'
+      if: steps.published.outputs.image == '' && steps.buildx.outcome == 'success'
       continue-on-error: true
       uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
       with:
@@ -41,18 +123,20 @@ runs:
         cache-to: ${{ inputs.no-cache != 'true' && 'type=gha,mode=max,ignore-error=true' || '' }}
 
     - name: Wait a minute
-      if: steps.image.outcome != 'success'
+      if: steps.published.outputs.image == '' && steps.image.outcome != 'success'
       shell: bash
       run: |
         echo "::warning::building the builder image failed; trying again in a minute"
         sleep 60
 
     - name: Set up Docker Buildx again
-      if: steps.buildx.outcome != 'success'
+      if: steps.published.outputs.image == '' && steps.buildx.outcome != 'success'
       uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      with:
+        driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
     - name: Build and cache Docker image again
-      if: steps.image.outcome != 'success'
+      if: steps.published.outputs.image == '' && steps.image.outcome != 'success'
       uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
       with:
         context: ./docker

@@ -114,12 +114,18 @@ share the next one's revision. Run `bump.yml` after a release too: with zelium u
 only `revision.txt` past the released version. A build of a zelium commit other than the pinned
 one gets `.g<commit>` appended and can't be released.
 
+`bump.yml` runs nothing of the zelium branch it moves to: it reads Helium's version as data from
+the version files of helium-chromium and helium-linux, as `helium_version.py` computes it, and
+moves the submodule and commits without a token or git credentials. Only its last step, which
+pushes (and opens the pull request), gets the run's token. `push: true`, straight to the branch
+without a pull request, follows zelium's `main` only.
+
 ## Workflows
 
 | Workflow | What it does |
 |---|---|
 | `build.yml` | The build. Run by hand: architecture, runner, mode, PGO, remote cache, release or not |
-| `build-parts.yml` | Called by `build.yml` once per architecture: a plan, a prepare job, four chained build jobs of up to 5 h, a link without the [ThinLTO cache](#thinlto-cache) when one is due, a package job, and the jobs that sign (below). Written by zelium's `chain` (`ci/zelium_ci/chain.py` in zelium), which `lint.yml` checks: change it there, not here |
+| `build-parts.yml` | Called by `build.yml` once per architecture: a plan, a prepare job, four chained build jobs of up to 5 h, a link without the [ThinLTO cache](#thinlto-cache) when one is due and the last part had no time for it, a package job, the [smoke test](#smoke-test), and the jobs that sign (below). Written by zelium's `chain` (`ci/zelium_ci/chain.py` in zelium), which `lint.yml` checks: change it there, not here |
 | `repackage.yml` | Packages the build tree a `build.yml` run left behind (its `build-cache-<arch>`) without compiling: [below](#packaging-a-finished-build-again) |
 | `verify.yml` | Prepares the tree without compiling (about 30 min), on pull requests and after `bump.yml` |
 | `smoke.yml` | Starts a build's packages on a fresh GitHub-hosted runner before they are released: [below](#smoke-test) |
@@ -127,6 +133,7 @@ one gets `.g<commit>` appended and can't be released.
 | `warm-helium-shard.yml` | Called by `warm-helium-cache.yml`: one shard's compiles, and the job that attests and publishes its manifest |
 | `cache-check.yml` | Starts and stops the remote cache as a build part would, without compiling: whether a slot's manifest (and a warm-up's) verifies and loads |
 | `bump.yml` | Moves `zelium` to the newest commit of a branch, keeps `revision.txt` on an unreleased version, opens a PR (or pushes) |
+| `builder-image.yml` | Builds `docker/build.Dockerfile` for amd64 and arm64 from scratch, publishes it to `ghcr.io/zeliumhq/zelium-linux-builder` and attests it, on `main`: [below](#runners-and-what-a-build-costs) |
 | `flake.yml` | Points the [Nix flake](#nix-and-nixos) at a release of `main` (`nix/sources.json`), once its tarballs' provenance checks out; called by `build.yml` and `repackage.yml` after a release |
 
 The parts mode is Helium's: a GitHub-hosted job stops after 6 h, so each job compiles for 5 h,
@@ -144,14 +151,17 @@ GitHub-hosted runner. The runner, the mode and the architectures are inputs of `
 - `do-release`: publish a GitHub release when every architecture built, in `parts` mode.
   The tag is the version, so run `bump.yml` (it moves `revision.txt` past a released version)
   before building again. Nothing is released unless the [smoke test](#smoke-test) of the same
-  run passed. The release job makes the tag itself, then the release on it: see
-  [Tags and main's workflows](#tags-and-mains-workflows).
+  run passed and `gpg_sign` signed every tarball (a release needs the GPG key, see
+  [Setting up the repository](#setting-up-the-repository)). The release job makes the tag itself,
+  then the release on it: see [Tags and main's workflows](#tags-and-mains-workflows).
 
 ### Smoke test
 
 `smoke.yml` (`.github/scripts/smoke-packages.sh`, and zelium's `smoke`) runs in every
-chained `build.yml` and `repackage.yml` run once the packages are there, on `ubuntu-24.04`
-(`ubuntu-24.04-arm` for arm64), with no secret and no write permission, in about 3 minutes:
+chained `build.yml` run (`build-parts.yml`'s `smoke` job, called with `smoke: true`) and every
+`repackage.yml` run once the packages are there, without waiting for the ThinLTO cache to be
+published, on `ubuntu-24.04` (`ubuntu-24.04-arm` for arm64), with no secret and no write
+permission, in about 3 minutes:
 
 1. the `.deb` installed with apt, with its AppArmor profile, so the sandbox works under Ubuntu's
    restriction of unprivileged user namespaces; then, with that restriction lifted, the tarball
@@ -165,8 +175,9 @@ chained `build.yml` and `repackage.yml` run once the packages are there, on `ubu
    `Browser.close` ends it with status 0.
 
 A failure to start, connect or load the page is tried once more with a new profile; a crash, a
-hang or a wrong version is not. The release job needs it to pass. To test the packages of an
-earlier run: `gh workflow run smoke.yml --ref main -f run-id=<run> -f arch=x86_64`.
+hang or a wrong version is not. Its failure fails the architecture's build, and the release job
+needs it to pass. To test the packages of an earlier run:
+`gh workflow run smoke.yml --ref main -f run-id=<run> -f arch=x86_64`.
 
 ### Tags and main's workflows
 
@@ -195,7 +206,9 @@ GitHub-hosted `ubuntu-latest`, `ubuntu-24.04` or `ubuntu-22.04` runner, the pinn
 `zelium-ref`, as the runner logged the run's inputs before the prepare job's first step), and
 `repackage.yml` running on `main`. Anything else is packaged without a signature or provenance,
 and `do-release` stops it before packaging. The attestations name `repackage.yml` instead of
-`build-parts.yml`, and so does the release's check.
+`build-parts.yml`, and so does the release's check. As in `build-parts.yml`, the package job signs
+nothing: its `gpg_sign` job, in the environment `release`, signs the tarball after checking it
+against the package job's checksums.
 
 ## Setting up the repository
 
@@ -203,8 +216,8 @@ Secrets (Settings → Secrets and variables → Actions):
 
 | Secret | |
 |---|---|
-| `GPG_PRIVATE_KEY` | Optional. Armored private key; the tarball then gets a detached `.asc` signature. Without it the builds are unsigned and still succeed. |
-| `GPG_PASSPHRASE` | Optional, with `GPG_PRIVATE_KEY`. |
+| `GPG_PRIVATE_KEY` | Needed to release: the armored private key of the tarball's detached `.asc` signature. Best kept as a secret of the environment `release` (below). Only the `gpg_sign` jobs read it, which run no build code and see only the tarball, checked against its package job's checksum; the package jobs never get it. A release without it fails at `gpg_sign`; other builds don't need it. |
+| `GPG_PASSPHRASE` | With `GPG_PRIVATE_KEY`. |
 | `ZELIUM_CACHE_ENDPOINT` | Optional, the remote compile cache: `grpcs://HOST:PORT` of the cache server. Without all four the builds run without the cache. A build with `use-cache: false` or a `zelium-ref` gets none of the four. |
 | `ZELIUM_CACHE_CA_CERT` | The CA (PEM) that the server's certificate must come from; no other root is trusted. |
 | `ZELIUM_CACHE_CLIENT_CERT` | The client certificate (PEM) the server requires. |
@@ -212,6 +225,18 @@ Secrets (Settings → Secrets and variables → Actions):
 
 `zeliumhq/zelium` and the Helium repositories it pins are public: the sources are fetched without
 a token.
+
+Environments (Settings → Environments), each with *Deployment branches and tags* limited to
+`main`:
+
+- `release`: the jobs that sign tarballs (`gpg_sign`) and publish releases. Its secrets can hold
+  the GPG key.
+- `cache-write`: the jobs that attest and publish to the remote cache (`cache_part_N`, `thinlto`,
+  and the warm-up's `publish`).
+
+Variables (Settings → Secrets and variables → Actions → Variables):
+
+- `ZELIUM_CACHE_MIN_EPOCH`: optional, the cache's epoch ([below](#revoking-cache-files)); unset is 0.
 
 Settings:
 
@@ -253,9 +278,16 @@ A Chromium official build (ThinLTO, CFI) is heavy for GitHub's standard runners:
   apart (zelium's `retry`). A part stops compiling 5 h 15 min into its job at the latest, which
   leaves slow downloads no way to crowd out handing the tree on before the 6 h limit. The builder
   image artifact is kept 3 days, long enough for all four parts.
-- Releases and `release-check` build the builder image from scratch (`no-cache`), without the
-  layers that other builds keep in the Actions cache, and save none. On runners with at least
-  72 GiB free, they skip the disk cleanup. Each unfinished part still transfers the full tree.
+- The builder image is pulled when `docker/builder-image.digest` names one that
+  `builder-image.yml` published for the current `docker/build.Dockerfile`, and only once
+  `gh attestation verify` finds `builder-image.yml` on `main` attested it on a GitHub-hosted
+  runner. `builder-image.yml` runs on every change of the Dockerfile on `main` and puts the line
+  for `docker/builder-image.digest` in its summary; the package
+  `ghcr.io/zeliumhq/zelium-linux-builder` has to be public for the build jobs to pull it.
+  Otherwise each build builds the image, with a buildkit pinned to its digest: releases and
+  `release-check` from scratch (`no-cache`), without the layers that other builds keep in the
+  Actions cache, and save none. On runners with at least 72 GiB free, release builds and the
+  ThinLTO cache check skip the disk cleanup. Each unfinished part still transfers the full tree.
   On a tight disk, tar removes files as it packs them. When no comparison is due, only packaging
   inputs travel to the package job. These include the unstripped binaries for the symbols zip,
   runtime files, locales, icons, GN arguments and release metadata. Builds that can require
@@ -316,7 +348,9 @@ its own, and its workflow commands are not acted on.
   (`packages-sha256`).
 - Only a build of `main` and the pinned zelium writes. Other builds of the pinned zelium read what
   `main` attested and store nothing; a build of a `zelium-ref`, whose code is anyone's, runs
-  without the cache and without its credentials.
+  without the cache and without its credentials. The `setup` job checks first that the pinned
+  zelium commit, whose CI package the signing jobs load, is on zelium's `main` (identical to it or
+  behind it): otherwise the build runs without the cache, signs nothing, and a release stops.
 - siso never executes anything remotely (`-re_exec_enable=false`): a miss, or a hit whose output
   is gone, compiles locally. Each architecture and profile has its own manifest slot,
   `linux-x86_64-official`, `linux-arm64-official`, and `-nopgo` for builds without PGO.
@@ -327,6 +361,21 @@ its own, and its workflow commands are not acted on.
 
 Each part's summary shows the slot, whether the manifest was verified, the hit rate and what was
 checked. `use-cache: false` in `build.yml` builds without any of it.
+
+### Revoking cache files
+
+Two ways turn down cache files that verify but must not be used any more, both read by
+`cache run` before anything reaches the proxy or the tree:
+
+- `ci/revoked.txt` in zelium lists the SHA-256 of revoked files (manifests, warm-up manifests,
+  ThinLTO archives), one per line. A build loads none of them: one that finds its slot's ThinLTO
+  archive revoked links cold, and the archive of that link replaces the revoked one. It takes
+  effect with the zelium commit this repository pins.
+- The repository variable `ZELIUM_CACHE_MIN_EPOCH` above 0 gives every slot the suffix
+  `_e<N>` (`linux-x86_64-official_e2`, and the warm-up's
+  `linux-x86_64-official_e2.helium-<key>.shard-<n>`), and turns down every file of a lower epoch.
+  Raising it starts every slot over: the next build compiles and links without the cache, and
+  writes the new slots. `cache-check.yml` checks the slot of the current epoch.
 
 ### Cache warm-up for a new Helium
 
@@ -373,7 +422,9 @@ cold. Only x86_64 builds use it: they are the ones the check below covers.
   build published, it publishes nothing. A build that linked cold always publishes. Archives stop
   at 8 GiB.
 - The first part of the next build fetches it (`cache run`) and unpacks it into the tree only if
-  this accepts it and its salt is the tree's, and links without it otherwise:
+  this accepts it, its salt is the tree's and it is not revoked, and links without it otherwise.
+  What the link started from is `cache run`'s own finding, which goes from part to part as a job
+  output (`thinlto-base-out`, `thinlto-base-in`), never the build's word:
 
   ```sh
   gh attestation verify thinlto.tar.zst --repo zeliumhq/zelium-linux \
@@ -391,11 +442,16 @@ with a restored cache and that the `setup` job's plan picks, before signing or p
 cache, it takes the build's tree (checked against the digest the last part reported), links the
 browser and the other binaries linked with the cache again with an empty cache, and compares the
 binaries and every entry the cold link wrote with the one of the same key that the build's link
-used. It runs on every such build until three checks in a row passed, then once a week
+used. The part that completed the build makes this comparison itself when zelium's
+`thinlto stage-plan` finds 3.5 hours left in its job and the disk has 32 GiB free: it hands its
+tree on first, then sets its link aside, links again in the same container with an empty cache
+until 20 minutes before the job's 6 hours, and compares. The `thinlto_check` job, on a fresh
+runner, runs only when the part left the comparison to it (too little time or disk). The
+comparison runs on every such build until three checks in a row passed, then once a week
 (`thinlto-check` in `build.yml`: `auto`, `always`, `never`). When anything differs, the `thinlto`
 job replaces `<slot>.thinlto` with a reset marker: the next builds link cold, a build that
 restored the cache before the reset does not publish, and the next three builds that restore one
-are checked again. A check that cannot finish publishes nothing.
+are checked again. A check that cannot finish publishes nothing, and its build is not released.
 
 On x86_64, releases and `release-check` can reuse the same verified ThinLTO archive.
 An unavailable, unverified or incompatible archive means a fresh link. The automatic schedule
@@ -417,7 +473,10 @@ package job reported, each with an attestation that names this workflow, ref and
 GitHub-hosted runner and this run (`repackage.yml` for a
 [repackaged build](#packaging-a-finished-build-again), whose notes link the run that compiled it).
 `release.env`, which comes out of the build container, is read as data (`scripts/release-env.sh`),
-never run. To check a download yourself, with the [GitHub CLI](https://cli.github.com/):
+never run, and only once it is checked against the digest its package job reported. Each
+tarball's `.asc` comes from the set its `gpg_sign` job reported (`signatures-sha256`), and
+nothing else of that artifact is released. To check a download yourself, with the
+[GitHub CLI](https://cli.github.com/):
 
 ```sh
 gh attestation verify zelium-0.23.0.1-z1-x86_64.AppImage --repo zeliumhq/zelium-linux \

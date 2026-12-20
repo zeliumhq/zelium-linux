@@ -1,7 +1,8 @@
 name: Link without the ThinLTO cache
 description: >-
-  Whether the linker's ThinLTO cache changed a build's output (README.md, "ThinLTO cache"): takes
-  the build tree the build's last part reported, sets its ThinLTO cache and the binaries linked
+  Whether the linker's ThinLTO cache changed a build's output (README.md, "ThinLTO cache"), when
+  the part that completed the build had no time to compare itself (in-part-check): takes the
+  build tree the build's last part reported, sets its ThinLTO cache and the binaries linked
   with it aside (zelium's `thinlto aside`), links those binaries again with an empty cache, and
   compares the binaries and every cache entry the new link wrote with the one of the same key the
   build's link used (`thinlto verdict`). Chromium warns that the cache can make builds
@@ -25,9 +26,13 @@ runs:
     - name: Load zelium's CI package
       uses: ./.github/actions/zelium-ci
 
+    # Only when the disk has less room than a build part with the whole tree needs: the
+    # deletions take minutes, which a fresh runner's 80 GB or so make unnecessary.
     - name: Free up runner space
       if: runner.environment == 'github-hosted'
       shell: bash
+      env:
+        ZELIUM_CLEANUP_SKIP_GIB: "72"
       run: bash ./.github/scripts/cleanup.sh
 
     - name: Download the build tree

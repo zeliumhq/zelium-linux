@@ -5,9 +5,12 @@
 #   release.sh INFO_DIR FILES_DIR
 #
 # INFO_DIR holds the release info of each architecture (build/release.env, written by
-# scripts/shared.sh and read here as data only, see scripts/release-env.sh); FILES_DIR the
-# AppImages (with their .zsync), tarballs (with their .asc when signed) and .debs. The tag is
-# zelium's version, such as 0.23.0.1-z1, on the commit of this repository that was built.
+# scripts/shared.sh and read here as data only, see scripts/release-env.sh), each the file its
+# package job reported in its checksums (PRODUCER_SUMS) before anything reads it; FILES_DIR the
+# AppImages (with their .zsync), tarballs and .debs. A signed release takes each tarball's
+# detached signature from SIGNATURES_DIR/zelium-signatures-<arch>, the set that the signing job
+# (gpg_sign) reported as SIGNATURES_SHA256. The tag is zelium's version, such as 0.23.0.1-z1, on
+# the commit of this repository that was built.
 #
 # The gate is zelium's `release verify-packages` (ci/zelium_ci/release.py), the same for a release
 # and for a release check: FILES_DIR holds exactly the files of ARCHES, each package's SHA-256 is
@@ -18,9 +21,11 @@
 # runner, made in this run.
 #
 # Environment: ARCHES (x86_64 and/or arm64, space-separated), PRODUCER_SUMS, SIGNED (true: the
-# tarballs carry detached signatures), SIGNER_WORKFLOW, BUILD_RUN_ID, PUBLISH (true releases; else
-# only the gate runs), PRERELEASE, GH_TOKEN (contents: write to publish, attestations: read), and
-# the repository's history and tags (actions/checkout with fetch-depth: 0) for the notes.
+# tarballs carry detached signatures), SIGNATURES_DIR and SIGNATURES_SHA256 (with SIGNED:
+# <arch>=<SHA-256 of the set> for each architecture, space-separated), SIGNER_WORKFLOW,
+# BUILD_RUN_ID, PUBLISH (true releases; else only the gate runs), PRERELEASE, GH_TOKEN (contents:
+# write to publish, attestations: read), and the repository's history and tags
+# (actions/checkout with fetch-depth: 0) for the notes.
 set -euo pipefail
 
 _root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -62,6 +67,21 @@ if [ ${#infos[@]} -ne ${#arches[@]} ]; then
     exit 1
 fi
 
+# Before anything reads them: INFO_DIR holds exactly the release info files that the package jobs
+# reported, each with the digest they reported. An artifact that anyone in the run uploaded under
+# that name is no package job's word.
+info_sums="$(mktemp)"
+trap 'rm -f "$info_sums"' EXIT
+grep -E '^[0-9a-f]{64}  zelium-[A-Za-z0-9._+-]+\.env$' "$PRODUCER_SUMS" > "$info_sums" || true
+if [ ! -s "$info_sums" ]; then
+    echo "::error::the package jobs' checksums name no release info file"
+    exit 1
+fi
+if ! zelium_ci artifact verify-set --dir "$info_dir" --manifest "$info_sums"; then
+    echo "::error::the release info files are not the ones the package jobs reported; not releasing"
+    exit 1
+fi
+
 # Every architecture's info has to be well formed (it is read, never run) and come from the same
 # sources.
 for info in "${infos[@]}"; do
@@ -84,6 +104,42 @@ if [ "${ZELIUM_PINNED}" != true ]; then
 fi
 
 tag="$(zelium_ci release tag --platform linux --version "$ZELIUM_VERSION")"
+for arch in "${arches[@]}"; do
+    if [ ! -f "${info_dir}/zelium-${tag}-${arch}.env" ]; then
+        echo "::error::no release info zelium-${tag}-${arch}.env for ${arch}"
+        exit 1
+    fi
+done
+
+# Each tarball's detached signature, from the set its signing job reported (and nothing else of
+# that artifact), next to the packages: the gate then wants exactly those.
+if [ "${SIGNED:-false}" = true ]; then
+    entries=()
+    read -r -a entries <<< "${SIGNATURES_SHA256:-}"
+    for arch in "${arches[@]}"; do
+        digest=''
+        for entry in "${entries[@]}"; do
+            if [ "${entry%%=*}" = "$arch" ]; then
+                digest="${entry#*=}"
+            fi
+        done
+        if ! [[ "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::no signatures-sha256 for ${arch}: its tarball was not signed"
+            exit 1
+        fi
+        signatures="${SIGNATURES_DIR:?the signatures of a signed release}/zelium-signatures-${arch}"
+        if ! zelium_ci artifact verify-set --dir "$signatures" --expected-sha256 "$digest"; then
+            echo "::error::zelium-signatures-${arch} is not the set its signing job reported"
+            exit 1
+        fi
+        signature="zelium-${tag}-${arch}_linux.tar.xz.asc"
+        if [ ! -f "${signatures}/${signature}" ] || [ -L "${signatures}/${signature}" ]; then
+            echo "::error::zelium-signatures-${arch} holds no ${signature}"
+            exit 1
+        fi
+        cp -- "${signatures}/${signature}" "${files_dir}/${signature}"
+    done
+fi
 
 gate=(--platform linux --dir "$files_dir" --tag "$tag" --producer-sums "$PRODUCER_SUMS"
       --signer-workflow "$signer" --run-id "$GITHUB_RUN_ID")

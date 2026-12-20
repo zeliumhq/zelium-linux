@@ -1,0 +1,182 @@
+name: Publish the builder image
+
+# Builds docker/build.Dockerfile from scratch for linux/amd64 and linux/arm64, each on a
+# GitHub-hosted runner of its own architecture, pushes both to
+# ghcr.io/zeliumhq/zelium-linux-builder by digest, merges them into one multi-arch index and signs
+# that index's build provenance as this workflow on main. The build jobs then pull the image by
+# the digest that docker/builder-image.digest names (.github/actions/builder-image), once
+# gh attestation verify finds this workflow on main signed it, instead of building it themselves.
+# The summary gives the line to put in docker/builder-image.digest; until that file names an
+# image of the current Dockerfile, every job builds the image itself as before.
+#
+# Who may do what: only main publishes, and only the merge job signs (id-token and attestations:
+# write); the build jobs push with packages: write. The image is built with no cache, by a
+# buildkit pinned to its digest, from a Dockerfile whose base is pinned to its digest and which
+# copies nothing in (its context holds no file the image depends on).
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - docker/build.Dockerfile
+      - .github/workflows/builder-image.yml
+  workflow_dispatch:
+
+# Every job asks for its own.
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: builder-image
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/zeliumhq/zelium-linux-builder
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push by digest
+        id: image
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
+        with:
+          context: ./docker
+          file: ./docker/build.Dockerfile
+          platforms: ${{ matrix.platform }}
+          no-cache: true
+          provenance: mode=max
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Note the digest
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::the build reported no image digest ('${DIGEST}')"
+            exit 1
+          fi
+          mkdir -p "${RUNNER_TEMP}/digests"
+          echo "$DIGEST" > "${RUNNER_TEMP}/digests/${PLATFORM//\//-}"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: builder-image-digest-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/digests/
+          if-no-files-found: error
+          retention-days: 1
+
+  # The multi-arch index of both images, tagged latest and with the commit, and its provenance,
+  # signed as this workflow on main: the identity the build jobs verify.
+  merge:
+    name: Merge and attest
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: builder-image-digest-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Merge the images
+        id: merge
+        run: |
+          sources=()
+          for platform in linux-amd64 linux-arm64; do
+            digest="$(cat "${RUNNER_TEMP}/digests/${platform}")"
+            if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::no image digest for ${platform}"
+              exit 1
+            fi
+            sources+=("${IMAGE}@${digest}")
+          done
+          docker buildx imagetools create -t "${IMAGE}:latest" -t "${IMAGE}:${GITHUB_SHA}" \
+            "${sources[@]}"
+          digest="$(docker buildx imagetools inspect "${IMAGE}:${GITHUB_SHA}" \
+            --format '{{json .Manifest}}' | python3 -c 'import json, sys; print(json.load(sys.stdin)["digest"])')"
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::no digest for the merged index ('${digest}')"
+            exit 1
+          fi
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.merge.outputs.digest }}
+          push-to-registry: true
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            /docker/build.Dockerfile
+          sparse-checkout-cone-mode: false
+
+      - name: Summary
+        env:
+          DIGEST: ${{ steps.merge.outputs.digest }}
+        run: |
+          dockerfile="$(sha256sum docker/build.Dockerfile | cut -d ' ' -f 1)"
+          {
+            echo "### Builder image"
+            echo ""
+            echo "\`${IMAGE}@${DIGEST}\` (linux/amd64, linux/arm64), tagged \`latest\` and \`${GITHUB_SHA}\`."
+            echo ""
+            echo "To build with it, put this line in \`docker/builder-image.digest\`:"
+            echo ""
+            echo '```'
+            echo "${DIGEST} ${dockerfile}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -3,9 +3,10 @@ name: Warm up the cache (one shard)
 # One shard of the cache warm-up (warm-helium-cache.yml, docs/warm-up.md): compiles its share of
 # the compiles of chrome and chromedriver in the tree that the warm-up's prep job prepared, with
 # the remote compile cache in write mode, and publishes the action-cache manifest of what it
-# compiled in a slot of its own, linux-x86_64-official.helium-<version>-<commit>.shard-<n>
-# (<commit>: the first 12 hex digits of the helium-linux commit), which only a build of exactly that
-# Helium looks at.
+# compiled in a slot of its own, linux-x86_64-official[_e<epoch>].helium-<version>-<commit>.shard-<n>
+# (<commit>: the first 12 hex digits of the helium-linux commit; _e<epoch> when the repository
+# variable ZELIUM_CACHE_MIN_EPOCH is above 0, as in the official build's slot), which only a build
+# of exactly that Helium looks at.
 #
 # Who may do what, as in build-parts.yml:
 # - compile runs the build's code (zelium as this repository pins it, Helium at a release) in the
@@ -55,7 +56,12 @@ permissions:
 
 env:
   ARCH: x86_64
-  WARM_SLOT: linux-x86_64-official.helium-${{ inputs.warm-key }}.shard-${{ inputs.shard }}
+  # The cache's epoch (empty or 0: none), and the suffix it gives the slot, as build-parts.yml's.
+  ZELIUM_CACHE_MIN_EPOCH: ${{ vars.ZELIUM_CACHE_MIN_EPOCH || '0' }}
+  WARM_SLOT: >-
+    ${{ format('linux-x86_64-official{0}.helium-{1}.shard-{2}',
+    (vars.ZELIUM_CACHE_MIN_EPOCH != '' && vars.ZELIUM_CACHE_MIN_EPOCH != '0') &&
+    format('_e{0}', vars.ZELIUM_CACHE_MIN_EPOCH) || '', inputs.warm-key, inputs.shard) }}
   MANIFEST_ARTIFACT: zelium-cache-manifest-shard-${{ inputs.shard }}
 
 jobs:
@@ -159,7 +165,9 @@ jobs:
 
       # Under zelium's `cache run`, as in the official build's parts: its own slot's manifest,
       # which an earlier run of this shard for the same Helium published, is loaded when
-      # warm-helium-shard.yml on main attested it (a re-run picks up where it was). siso stops
+      # warm-helium-shard.yml on main attested it (gh attestation verify, with GH_TOKEN, which the
+      # build never gets), it is of the cache's epoch and not revoked (a re-run picks up where it
+      # was). siso stops
       # 5 h 15 min into the job at the latest, which leaves 45 minutes of the 6 hours to stop the
       # proxy and hand its manifest to publish. A shard that runs out of time succeeds with
       # status=timeout and publishes what it compiled; compiling without the cache in write mode
@@ -173,6 +181,7 @@ jobs:
           _use_existing_image: true
           _runner_environment: ${{ runner.environment }}
           _use_remoteexec: true
+          GH_TOKEN: ${{ github.token }}
           ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
           ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
           ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
@@ -182,6 +191,7 @@ jobs:
           export _task_deadline
           python3 "$ZELIUM_CI/zelium_ci" cache run --platform linux --mode write \
             --slot "$WARM_SLOT" --signer-workflow warm-helium-shard.yml \
+            --min-epoch "$ZELIUM_CACHE_MIN_EPOCH" --revoked-file "$ZELIUM_CI/revoked.txt" \
             --zelium-root "$ZELIUM_CI_ROOT" \
             --manifest-out "${RUNNER_TEMP}/zelium-cache-manifest/ac.new.zst" \
             --stats-out "${RUNNER_TEMP}/warm-proxy-stats.json" \
@@ -247,8 +257,9 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # The only job here that signs anything: GitHub-hosted, no build code, main only, with zelium's
-  # CI package of the pinned submodule.
+  # The only job here that signs anything: GitHub-hosted, no build code, main only (and in the
+  # environment cache-write, as build-parts.yml's cache_part jobs), with zelium's CI package of
+  # the pinned submodule.
   publish:
     name: Publish the cache manifest
     needs: compile
@@ -257,6 +268,7 @@ jobs:
       && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    environment: cache-write
     permissions:
       contents: read
       id-token: write

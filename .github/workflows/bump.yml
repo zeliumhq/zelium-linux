@@ -3,12 +3,17 @@ name: Update zelium
 # Moves the zelium submodule to the newest commit of a zelium branch, keeps revision.txt on a
 # version that isn't out yet (.github/scripts/bump.sh), and checks that the result still prepares
 # (verify.yml) before anyone spends a day building it.
+#
+# The token that writes reaches one step, the one that pushes: the checkout keeps no credentials,
+# the list of what is out is read before anything of the zelium branch is on the disk, and the
+# update itself runs no code of that branch (Helium's version is read from its version files as
+# data) and has no token at all. push=true, straight to this branch, follows zelium's main only.
 
 on:
   workflow_dispatch:
     inputs:
       zelium-branch:
-        description: "The zelium branch to follow"
+        description: "The zelium branch to follow (push=true: main only)"
         type: string
         default: main
       push:
@@ -16,9 +21,9 @@ on:
         type: boolean
         default: false
 
+# Every job asks for its own.
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 # One update at a time: a run waits for the one before it to push. GitHub keeps only the newest
 # waiting run, which is enough, since each run follows the branch's newest commit.
@@ -26,38 +31,78 @@ concurrency:
   group: bump
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   bump:
     name: Update the submodule
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
     outputs:
-      changed: ${{ steps.bump.outputs.changed }}
-      moved: ${{ steps.bump.outputs.moved }}
-      ref: ${{ steps.bump.outputs.ref }}
+      changed: ${{ steps.push.outputs.changed || steps.update.outputs.changed }}
+      moved: ${{ steps.update.outputs.moved }}
+      ref: ${{ steps.push.outputs.ref }}
     steps:
+      - name: Check the inputs
+        env:
+          ZELIUM_BRANCH: ${{ inputs.zelium-branch }}
+          BUMP_PUSH: ${{ inputs.push }}
+        run: |
+          if [ "$BUMP_PUSH" = true ] && [ "$ZELIUM_BRANCH" != main ]; then
+            echo "::error::push=true follows zelium's main only, not '${ZELIUM_BRANCH}'"
+            exit 1
+          fi
+
       - name: Clone repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # The branch as it is now, not github.sha, the commit it was at when the run was queued:
           # a run that waited for another starts from that one's commit.
           ref: ${{ github.ref }}
+          persist-credentials: false
+
+      - name: Load zelium's CI package
+        uses: ./.github/actions/zelium-ci
+
+      # The tags and releases that are out, drafts included (which only this token sees), before
+      # anything of the zelium branch is fetched.
+      - name: Find what is out
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash ./.github/scripts/bump.sh released
 
       - name: Check out zelium
         uses: ./.github/actions/sources
 
       - name: Update zelium
-        id: bump
+        id: update
+        env:
+          ZELIUM_BRANCH: ${{ inputs.zelium-branch }}
+          BUMP_PUSH: ${{ inputs.push }}
+        run: bash ./.github/scripts/bump.sh update
+
+      - name: Push
+        id: push
+        if: steps.update.outputs.changed == 'true'
         env:
           ZELIUM_BRANCH: ${{ inputs.zelium-branch }}
           BUMP_PUSH: ${{ inputs.push }}
           GH_TOKEN: ${{ github.token }}
-        run: bash ./.github/scripts/bump.sh
+        run: bash ./.github/scripts/bump.sh push
 
   verify:
     name: Verify
     needs: bump
     # Not after a change of revision.txt alone: zelium is what was verified before.
     if: needs.bump.outputs.changed == 'true' && needs.bump.outputs.moved == 'true'
+    permissions:
+      contents: read
+      attestations: read
     uses: ./.github/workflows/verify.yml
     with:
       ref: ${{ needs.bump.outputs.ref }}

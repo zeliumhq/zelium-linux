@@ -5,7 +5,9 @@
 #   _ci_step=build    compiles for at most _task_timeout seconds (default 5 h, 0: no limit), then
 #                     stops so the next job can continue; reports status=running|completed
 #   _ci_step=all      prepares and compiles in one go, without a time limit
-#   _ci_step=relink   links the browser (and _relink_targets) again: .github/actions/thinlto-check
+#   _ci_step=relink   links the browser (and _relink_targets) again: .github/actions/thinlto-check,
+#                     or the build part that compares its own link (stopped after _task_timeout
+#                     seconds when that is set)
 #   _ci_step=prepare-warm, build-warm
 #                     the cache warm-up (docs/warm-up.md): prepare_tree_warm, and compile_warm of
 #                     shard _warm_shard of _warm_shards; reports status=completed|timeout
@@ -109,12 +111,18 @@ compile() {
     return "$rc"
 }
 
-# The ThinLTO cache check (.github/actions/thinlto-check): links the binaries that `thinlto aside`
-# set aside (_relink_targets, names in out/Default; the browser, zelium or helium before zelium's
-# rename, without it) again in the tree the build handed over, with an empty ThinLTO cache and
-# without the cache server (siso --offline): only the links run.
+# The ThinLTO cache check (.github/actions/thinlto-check, or the part that completed the build):
+# links the binaries that `thinlto aside` set aside (_relink_targets, names in out/Default; the
+# browser, zelium or helium before zelium's rename, without it) again in the tree the build handed
+# over, with an empty ThinLTO cache and without the cache server (siso --offline): only the links
+# run. With _task_timeout (the part's deadline) siso is stopped then, and the comparison finds the
+# link incomplete.
 relink() {
-    local targets=() target
+    local targets=() target timeout_s="${_task_timeout:-0}"
+    if ! [[ "$timeout_s" =~ ^[0-9]{1,6}$ ]]; then
+        echo "_task_timeout must be seconds, not '${timeout_s}'" >&2
+        return 1
+    fi
     read -r -a targets <<< "${_relink_targets:-}"
     if [ "${#targets[@]}" -eq 0 ]; then
         targets=("$(browser_binary)")
@@ -129,7 +137,14 @@ relink() {
     export SISO_PATH="${_src_dir}/third_party/siso/cipd/siso"
     unset _reapi _reapi_address
     siso_cache_flags
-    python3 third_party/depot_tools/autoninja.py -C out/Default "${_siso_flags[@]}" "${targets[@]}"
+    if [ "$timeout_s" -gt 0 ]; then
+        timeout -k 5m -s INT "${timeout_s}s" \
+            python3 third_party/depot_tools/autoninja.py -C out/Default "${_siso_flags[@]}" \
+            "${targets[@]}"
+    else
+        python3 third_party/depot_tools/autoninja.py -C out/Default "${_siso_flags[@]}" \
+            "${targets[@]}"
+    fi
     siso_state_report
     for target in "${targets[@]}"; do
         if [ ! -f "${_out_dir}/${target}" ]; then

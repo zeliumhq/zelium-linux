@@ -12,13 +12,20 @@ inputs:
     required: true
   producer-sums:
     description: >-
-      The sha256sum lines of the packages, as the package jobs reported them in their job outputs
-      (build-parts.yml's packages-sha256, of each architecture)
+      The sha256sum lines of the packages and release info files, as the package jobs reported
+      them in their job outputs (build-parts.yml's packages-sha256, of each architecture)
     required: true
   signed:
     description: "'true' when the tarballs must carry their detached GPG signatures"
     required: false
     default: "false"
+  signatures-sha256:
+    description: >-
+      With signed: <arch>=<digest> for each architecture, space-separated, the digest being the
+      signing job's signatures-sha256 (build-parts.yml's output) of the set in its artifact
+      zelium-signatures-<arch>
+    required: false
+    default: ""
   publish:
     description: "'true' creates the release; else only the gate runs (a release check)"
     required: false
@@ -75,6 +82,15 @@ runs:
         path: ${{ runner.temp }}/zelium-release
         merge-multiple: true
 
+    # One directory each, zelium-signatures-<arch>: release.sh checks each set against the digest
+    # its signing job reported before it takes the signature.
+    - name: Download the tarballs' signatures
+      if: inputs.signed == 'true'
+      uses: ./.github/actions/download-artifact
+      with:
+        pattern: zelium-signatures-*
+        path: ${{ runner.temp }}/zelium-signatures
+
     - name: Check and release
       id: create
       shell: bash
@@ -83,6 +99,7 @@ runs:
         ARCHES: ${{ inputs.arches }}
         SUMS: ${{ inputs.producer-sums }}
         SIGNED: ${{ inputs.signed }}
+        SIGNATURES_SHA256: ${{ inputs.signatures-sha256 }}
         PUBLISH: ${{ inputs.publish }}
         PRERELEASE: ${{ inputs.prerelease }}
         SIGNER_WORKFLOW: ${{ inputs.signer-workflow }}
@@ -91,5 +108,6 @@ runs:
         PRODUCER_SUMS="${RUNNER_TEMP}/zelium-producer-sums.txt"
         printf '%s\n' "$SUMS" | sed '/^$/d' > "$PRODUCER_SUMS"
         export PRODUCER_SUMS
+        export SIGNATURES_DIR="${RUNNER_TEMP}/zelium-signatures"
         bash ./.github/scripts/release.sh "${RUNNER_TEMP}/zelium-release-info" \
           "${RUNNER_TEMP}/zelium-release"

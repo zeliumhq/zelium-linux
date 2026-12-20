@@ -13,7 +13,7 @@ name: Warm up the cache for a Helium release
 # GitHub-hosted runners, and publish attested manifests of what they compiled. The official build
 # (build-parts.yml) loads those manifests along with its own when its tree is of the same Helium.
 #
-# Who may do what: check and prep have contents: read only; a shard's compile job adds
+# Who may do what: check has contents: read only; prep and a shard's compile job add
 # attestations: read, and its publish job (GitHub-hosted, no build code, main only) id-token and
 # attestations: write; cleanup actions: write. The shards take the tree that prep reported
 # (tree-sha256), and each builds reapi-trust-proxy itself (zelium's CI package).
@@ -49,6 +49,11 @@ concurrency:
 
 env:
   ARCH: x86_64
+  # The suffix the cache's epoch (ZELIUM_CACHE_MIN_EPOCH above 0) gives the shards' slots, as
+  # warm-helium-shard.yml names them.
+  EPOCH_SUFFIX: >-
+    ${{ (vars.ZELIUM_CACHE_MIN_EPOCH != '' && vars.ZELIUM_CACHE_MIN_EPOCH != '0') &&
+    format('_e{0}', vars.ZELIUM_CACHE_MIN_EPOCH) || '' }}
 
 jobs:
   check:
@@ -78,9 +83,11 @@ jobs:
             echo "::error::'${TAG}' is not a Helium release tag (A.B.C.D)"
             exit 1
           fi
-          # linux-x86_64-official.helium-<tag>-<12 hex>.shard-NN has to fit the proxy's 64 characters.
-          if [ "${#TAG}" -gt 13 ]; then
-            echo "::error::'${TAG}' is longer than the 13 characters a warm-up slot has room for"
+          # linux-x86_64-official[_e<epoch>].helium-<tag>-<12 hex>.shard-NN (warm-helium-shard.yml)
+          # has to fit the proxy's 64 characters.
+          longest="linux-x86_64-official${EPOCH_SUFFIX}.helium-${TAG}-000000000000.shard-16"
+          if [ "${#longest}" -gt 64 ]; then
+            echo "::error::'${TAG}' is too long for a warm-up slot (${longest} is over 64 characters)"
             exit 1
           fi
           if ! [[ "$SHARDS" =~ ^([1-9]|1[0-6])$ ]]; then
@@ -135,8 +142,10 @@ jobs:
     needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 240
+    # attestations: read for the published builder image's provenance (.github/actions/builder-image).
     permissions:
       contents: read
+      attestations: read
     outputs:
       version: ${{ steps.version.outputs.version }}
       key: ${{ steps.version.outputs.key }}
@@ -209,7 +218,7 @@ jobs:
             echo "version=${HELIUM_VERSION}"
             echo "key=${HELIUM_VERSION}-${HELIUM_LINUX_COMMIT:0:12}"
           } >> "$GITHUB_OUTPUT"
-          echo "| Warm-up key | \`${HELIUM_VERSION}-${HELIUM_LINUX_COMMIT:0:12}\` (slots \`linux-x86_64-official.helium-${HELIUM_VERSION}-${HELIUM_LINUX_COMMIT:0:12}.shard-N\`) |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Warm-up key | \`${HELIUM_VERSION}-${HELIUM_LINUX_COMMIT:0:12}\` (slots \`linux-x86_64-official${EPOCH_SUFFIX}.helium-${HELIUM_VERSION}-${HELIUM_LINUX_COMMIT:0:12}.shard-N\`) |" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Report what went into the tree
         if: always()

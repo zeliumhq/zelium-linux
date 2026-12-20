@@ -6,13 +6,14 @@ name: Package a finished build
 # after the last part. It runs this ref's packaging (.github/actions/package, the same as
 # build-parts.yml's package job) and leaves the source run's artifact alone.
 #
-# Its packages are signed (GPG, when the key is set), attested and can be released only when
-# check-build-run.sh finds the run to be one that build.yml itself would release: build.yml on
-# main, at a commit of main, every job on a GitHub-hosted runner of the labels build-parts.yml
-# signs on, and the pinned zelium; and this workflow runs on main. The release then verifies
-# repackage.yml's attestations instead of build-parts.yml's, with the same gate (zelium's `release
+# Its packages are attested, and signed and released (do-release), only when check-build-run.sh
+# finds the run to be one that build.yml itself would release: build.yml on main, at a commit of
+# main, every job on a GitHub-hosted runner of the labels build-parts.yml signs on, and the
+# pinned zelium; and this workflow runs on main. The release then verifies repackage.yml's
+# attestations instead of build-parts.yml's, with the same gate (zelium's `release
 # verify-packages`). The package job checks the run's artifact against the SHA-256 that GitHub
-# recorded for it when the run uploaded it.
+# recorded for it when the run uploaded it, and signs nothing: as in build-parts.yml, the
+# tarball's signature comes from gpg_sign, in the environment release, which runs no build code.
 
 on:
   workflow_dispatch:
@@ -107,8 +108,6 @@ jobs:
           artifact-id: ${{ needs.source.outputs.artifact-id }}
           artifact-sha256: ${{ needs.source.outputs.artifact-sha256 }}
           github-token: ${{ github.token }}
-          gpg-private-key: ${{ needs.source.outputs.trusted == 'true' && secrets.GPG_PRIVATE_KEY || '' }}
-          gpg-passphrase: ${{ needs.source.outputs.trusted == 'true' && secrets.GPG_PASSPHRASE || '' }}
 
       # The tree's release info names the commit of this repository it was prepared from: the run's.
       - name: Check that the tree is the run's
@@ -153,6 +152,82 @@ jobs:
         with:
           subject-checksums: ${{ runner.temp }}/checksums.txt
 
+  # As build-parts.yml's gpg_sign job: the tarball's detached signature, in the environment
+  # release (which holds the GPG key), without build code, of the tarball alone, checked against
+  # its line of the package job's checksums. Only for a release of main.
+  gpg_sign:
+    name: Sign the tarball
+    needs: [source, package]
+    if: >-
+      ${{ !cancelled() && needs.package.result == 'success' && needs.source.outputs.trusted == 'true'
+      && inputs.do-release && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+    outputs:
+      signatures-sha256: ${{ steps.hash.outputs.signatures-sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/zelium-ci
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: zelium-${{ needs.package.outputs.version }}-${{ inputs.arch }}-linux
+          path: tarball
+
+      - name: Check the tarball
+        env:
+          CHECKSUMS: ${{ needs.package.outputs.checksums }}
+        run: |
+          printf '%s\n' "$CHECKSUMS" \
+            | grep -E '^[0-9a-f]{64}  zelium-[A-Za-z0-9._+-]+_linux\.tar\.xz$' \
+            > "$RUNNER_TEMP/tarball.sha256" || true
+          if [ "$(wc -l < "$RUNNER_TEMP/tarball.sha256")" -ne 1 ]; then
+            echo "::error::the package job's checksums name no single tarball"
+            exit 1
+          fi
+          python3 "$ZELIUM_CI/zelium_ci" artifact verify-set --dir tarball \
+            --manifest "$RUNNER_TEMP/tarball.sha256"
+
+      - name: Sign the tarball
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GPG_PRIVATE_KEY" ]; then
+            echo "::error::no GPG_PRIVATE_KEY (a secret of the environment release or of the" \
+              "repository): a release needs the tarball's signature"
+            exit 1
+          fi
+          tarball="$(cut -d ' ' -f 3- "$RUNNER_TEMP/tarball.sha256")"
+          export GNUPGHOME="$RUNNER_TEMP/zelium-gnupg"
+          rm -rf "$GNUPGHOME"
+          install -d -m 700 "$GNUPGHOME"
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --quiet --import
+          mkdir -p signatures
+          printf '%s' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback \
+            --passphrase-fd 0 --armor --detach-sign \
+            --output "signatures/${tarball}.asc" "tarball/${tarball}"
+          gpg --batch --verify "signatures/${tarball}.asc" "tarball/${tarball}"
+
+      - name: Hash the signatures
+        id: hash
+        run: python3 "$ZELIUM_CI/zelium_ci" artifact hash signatures --output signatures-sha256
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: zelium-signatures-${{ inputs.arch }}
+          path: signatures/
+          if-no-files-found: error
+          overwrite: true
+
   # The packages start and work (smoke.yml); nothing is released without it.
   smoke:
     name: Smoke test
@@ -166,10 +241,10 @@ jobs:
       arch: ${{ inputs.arch }}
 
   # A ref on this commit that lets the release job tag it with the run's token even after main's
-  # workflows changed (zelium's `release anchor`).
+  # workflows changed (zelium's `release anchor`). Only on main, the one ref that releases.
   anchor:
     name: Hold the commit for the release
-    if: inputs.do-release
+    if: github.ref == 'refs/heads/main' && inputs.do-release
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -187,13 +262,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 "$ZELIUM_CI/zelium_ci" release anchor create
 
+  # In the environment release, which allows main only; it reads none of its secrets.
   release:
     name: Create release
-    needs: [source, package, attest, smoke]
+    needs: [source, package, attest, smoke, gpg_sign]
     if: >-
-      ${{ !cancelled() && inputs.do-release && needs.source.outputs.trusted == 'true'
-      && needs.attest.result == 'success' && needs.smoke.result == 'success' }}
+      ${{ !cancelled() && inputs.do-release && github.ref == 'refs/heads/main'
+      && needs.source.outputs.trusted == 'true' && needs.attest.result == 'success'
+      && needs.smoke.result == 'success' && needs.gpg_sign.result == 'success' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: release
     permissions:
       contents: write
       # gh attestation verify of every file before it is published
@@ -213,7 +292,8 @@ jobs:
           token: ${{ github.token }}
           arches: ${{ inputs.arch }}
           producer-sums: ${{ needs.package.outputs.checksums }}
-          signed: ${{ secrets.GPG_PRIVATE_KEY != '' }}
+          signed: "true"
+          signatures-sha256: ${{ inputs.arch }}=${{ needs.gpg_sign.outputs.signatures-sha256 }}
           publish: "true"
           prerelease: ${{ inputs.prerelease }}
           signer-workflow: repackage.yml

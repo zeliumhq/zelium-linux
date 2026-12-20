@@ -1,0 +1,7 @@
+# The builder image that builder-image.yml published for docker/build.Dockerfile, which the build
+# jobs pull instead of building it (.github/actions/builder-image): one line
+#
+#   sha256:<digest of the image index> <SHA-256 of docker/build.Dockerfile>
+#
+# as builder-image.yml's summary gives it. Without that line, or when docker/build.Dockerfile
+# changed since, every job builds the image itself.

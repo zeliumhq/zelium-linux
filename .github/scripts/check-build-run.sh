@@ -194,7 +194,7 @@ fi
 } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 
 if [ "$trusted" = true ]; then
-    echo "trusted: the packages get signed (with a GPG key set), attested and can be released"
+    echo "trusted: the packages get attested, and with do-release signed (gpg_sign) and released"
     exit 0
 fi
 for reason in "${reasons[@]}"; do

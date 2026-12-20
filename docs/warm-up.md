@@ -84,8 +84,10 @@ Each shard takes the tree prep reported (its SHA-256, with the builder image's) 
 own slot,
 `linux-x86_64-official.helium-<key>.shard-<n>`, where the key is the Helium version and the first
 12 hex digits of the helium-linux commit it compiled (`0.23.3.1-83f1451d2e01`; the check job's
-summary shows it). It starts from that slot's manifest, so a second run of the same release picks
-up where the first stopped. Its `publish` job (GitHub-hosted,
+summary shows it). With the cache's epoch `ZELIUM_CACHE_MIN_EPOCH` above 0 the platform slot
+carries it, as the official build's does: `linux-x86_64-official_e<N>.helium-<key>.shard-<n>`.
+It starts from that slot's manifest, so a second run of the same release picks up where the
+first stopped. Its `publish` job (GitHub-hosted,
 no build code, `id-token` and `attestations: write`, main only) checks, attests and publishes the
 manifest exactly like `build-parts.yml`'s `cache_part` jobs, so the signer of warm-up manifests is
 `warm-helium-shard.yml`:
