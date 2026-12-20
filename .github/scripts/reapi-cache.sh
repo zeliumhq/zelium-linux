@@ -682,7 +682,7 @@ cmd_start() {
 }
 
 cmd_stop() {
-    local stats="" saved=false mismatch logged security=false publish=false reason pid i writes
+    local stats="" saved=false mismatch logged publish=false reason pid i writes
     local sum=''
 
     if [ ! -x "$proxy" ] || [ ! -f "${state}/control.json" ]; then
@@ -719,18 +719,23 @@ cmd_stop() {
         cat "${state}/summary.md" >> "$summary"
     fi
 
-    # The counter, and the proxy's log for when it couldn't report it (it logs every rejected blob
-    # as "SECURITY:"), as did the manifest download at the start.
-    mismatch="$(grep -o '"cas_mismatch_count":[0-9]*' <<< "$stats" | cut -d: -f2)" || mismatch=0
-    logged="$(cat "${state}/serve.log" "${state}/pull.log" 2>/dev/null | grep -c 'SECURITY:')" \
-        || logged=0
-    if [ "$logged" -gt "${mismatch:-0}" ]; then
+    # If stop lost its reply, require the proxy's final counters.
+    # Never publish a manifest from the log alone.
+    if [ -z "$stats" ] && [ -f "${state}/serve.log" ]; then
+        saved=false
+        stats="$(sed -n 's/^.*final stats: {/stats: {/p' "${state}/serve.log" | tail -n 1)"
+    fi
+    if ! mismatch="$(jq -er '.cas_mismatch_count | select(type == "number" and . >= 0 and . == floor)' \
+            <<< "${stats#stats: }")" || ! [[ "$mismatch" =~ ^[0-9]+$ ]]; then
+        echo "::error::The cache proxy did not report a valid CAS mismatch count"
+        echo "publish=false" >> "$output"
+        return 1
+    fi
+    logged="$(cat "${state}/serve.log" "${state}/pull.log" 2>/dev/null | grep -c 'SECURITY:' || true)"
+    if [ "$logged" -gt "$mismatch" ]; then
         mismatch="$logged"
     fi
-    if [ "${mismatch:-0}" -gt 0 ]; then
-        security=true
-    fi
-    if [ "$security" = true ]; then
+    if [ "$mismatch" -gt 0 ]; then
         echo "::error title=SECURITY: CAS SHA-256 mismatch detected::the remote cache sent" \
             "${mismatch} blob(s) whose SHA-256 didn't match their digest. They were rejected" \
             "and built locally, but the cache server is corrupt or tampered with. Nothing is" \
