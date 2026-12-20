@@ -3,15 +3,20 @@
 # explicitly instead of relying on dpkg-dev to pull it in, and leaves out sccache: on
 # GitHub-hosted runners the Actions cache it would use holds a fraction of a Chromium build's
 # objects, and in zelium's chained builds it never got a single hit.
-FROM debian:trixie-slim
+#
+# The base is pinned to the digest of the multi-arch image index (amd64 and arm64 resolve from it);
+# Dependabot proposes new digests for both Dockerfiles together. There is no apt-get upgrade:
+# the base's packages are the pinned ones, and apt-get install brings in newer dependencies where
+# a package needs them.
+FROM debian:trixie-slim@sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747
 
 ARG UID=1000
 ARG GID=$UID
 
-# set deb to non-interactive mode and upgrade packages; a download that fails is tried 5 times
+# set deb to non-interactive mode; a download that fails is tried 5 times
 RUN echo 'debconf debconf/frontend select Noninteractive' | debconf-set-selections && export DEBIAN_FRONTEND=noninteractive
 RUN echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries
-RUN apt-get -y update && apt-get -y upgrade
+RUN apt-get -y update
 
 # install all needed distro packages
 RUN apt-get -y install bison ca-certificates curl debhelper desktop-file-utils flex gsettings-desktop-schemas-dev imagemagick \

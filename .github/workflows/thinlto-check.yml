@@ -22,7 +22,7 @@ on:
         required: true
         type: string
       runs-on:
-        description: "A runner label, or a JSON array of labels: the build's"
+        description: "The build's runner label"
         required: true
         type: string
       slot:
@@ -52,14 +52,14 @@ env:
 jobs:
   check:
     name: Check the ThinLTO cache
-    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
+    runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 150
     permissions:
       contents: read
     outputs:
       result: ${{ steps.verdict.outputs.result }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -130,7 +130,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
           sparse-checkout: |

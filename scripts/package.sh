@@ -11,8 +11,7 @@
 # it to the commit's; in the AppImage mksquashfs sets it), the tarball lists them in name order
 # with root as their owner, xz runs a fixed number of threads, the symbols zip is written in name
 # order, and dpkg-deb, which the .deb's debbuild runs, takes SOURCE_DATE_EPOCH itself. The
-# AppImage's runtime is type2-runtime's continuous release of when the packaging image was built
-# (docker/package.Dockerfile), so a new image can change the AppImage's first megabyte.
+# AppImage's runtime is a release of type2-runtime that docker/package.Dockerfile pins by SHA-256.
 #
 # The browser's binary is `zelium`, with zelium's desktop file, app id and profile directory built
 # in (zelium's docs/product-name.md). A zelium from before that rename (2026-12-18) builds Helium's

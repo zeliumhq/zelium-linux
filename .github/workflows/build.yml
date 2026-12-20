@@ -9,21 +9,17 @@ on:
         options: [x86_64, arm64, both]
         default: x86_64
       runner:
-        description: >-
-          runs-on of the build jobs: a label, or a JSON array of labels.
-          Empty: the ZELIUM_RUNNER repository variable, else ubuntu-latest.
-          Only ubuntu-latest, ubuntu-24.04 and ubuntu-22.04 write the remote cache and can be released
-        type: string
-        default: ""
+        description: "GitHub-hosted runner label of the build jobs"
+        type: choice
+        options: [ubuntu-latest, ubuntu-24.04, ubuntu-22.04]
+        default: ubuntu-latest
       mode:
         description: >-
-          parts: chained jobs of up to 6 h each, for GitHub-hosted runners.
-          release-check: run the release build and smoke tests without signing with GPG or publishing.
-          single: one long job, for self-hosted runners only (never released, reads the cache only).
-          default: the ZELIUM_BUILD_MODE repository variable, else parts
+          parts: chained jobs of up to 6 h each.
+          release-check: run the release build and smoke tests without signing with GPG or publishing
         type: choice
-        options: [default, parts, release-check, single]
-        default: default
+        options: [parts, release-check]
+        default: parts
       zelium-ref:
         description: "Build this branch, tag or commit of zeliumhq/zelium instead of the pinned one (no release then)"
         type: string
@@ -54,7 +50,7 @@ on:
         type: boolean
         default: false
       do-release:
-        description: "Create a GitHub release when the build succeeds (chained builds on GitHub-hosted runners only)"
+        description: "Create a GitHub release when the build succeeds"
         type: boolean
         default: false
       prerelease:
@@ -83,7 +79,7 @@ jobs:
     outputs:
       check: ${{ steps.plan.outputs.check }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
           sparse-checkout: .github/scripts
@@ -95,16 +91,22 @@ jobs:
   parts:
     needs: link_schedule
     name: Build ${{ matrix.arch }} (chained jobs)
-    if: >-
-      !cancelled() && !failure() && (inputs.mode == 'release-check' ||
-      (inputs.mode != 'default' && inputs.mode || vars.ZELIUM_BUILD_MODE || 'parts') == 'parts')
+    if: ${{ !cancelled() && !failure() }}
     strategy:
       matrix:
         arch: ${{ fromJSON(inputs.arch == 'both' && '["x86_64","arm64"]' || format('["{0}"]', inputs.arch)) }}
       max-parallel: 2
       fail-fast: true
     uses: ./.github/workflows/build-parts.yml
-    secrets: inherit
+    # Only what build-parts.yml uses. The cache's credentials only reach a build that uses the cache,
+    # and the GPG key only a build that may be released (build-parts.yml gates it further).
+    secrets:
+      GPG_PRIVATE_KEY: ${{ inputs.do-release && inputs.mode != 'release-check' && secrets.GPG_PRIVATE_KEY || '' }}
+      GPG_PASSPHRASE: ${{ inputs.do-release && inputs.mode != 'release-check' && secrets.GPG_PASSPHRASE || '' }}
+      ZELIUM_CACHE_ENDPOINT: ${{ inputs.use-cache && inputs.zelium-ref == '' && secrets.ZELIUM_CACHE_ENDPOINT || '' }}
+      ZELIUM_CACHE_CA_CERT: ${{ inputs.use-cache && inputs.zelium-ref == '' && secrets.ZELIUM_CACHE_CA_CERT || '' }}
+      ZELIUM_CACHE_CLIENT_CERT: ${{ inputs.use-cache && inputs.zelium-ref == '' && secrets.ZELIUM_CACHE_CLIENT_CERT || '' }}
+      ZELIUM_CACHE_CLIENT_KEY: ${{ inputs.use-cache && inputs.zelium-ref == '' && secrets.ZELIUM_CACHE_CLIENT_KEY || '' }}
     # The most any of its jobs gets: build-parts.yml grants id-token and attestations: write only to
     # its cache_part and attest jobs (GitHub-hosted, no build code), actions: write only to its
     # cleanup job; the build jobs get contents and attestations: read.
@@ -115,7 +117,7 @@ jobs:
       attestations: write
     with:
       arch: ${{ matrix.arch }}
-      runs-on: ${{ inputs.runner || vars.ZELIUM_RUNNER || 'ubuntu-latest' }}
+      runs-on: ${{ inputs.runner }}
       zelium-ref: ${{ inputs.zelium-ref }}
       pgo: ${{ inputs.pgo }}
       use-cache: ${{ inputs.use-cache }}
@@ -128,27 +130,6 @@ jobs:
             (!inputs.use-cache || matrix.arch != 'x86_64')) }}
       release-check: ${{ inputs.mode == 'release-check' }}
       repro: ${{ inputs.repro }}
-
-  single:
-    name: Build ${{ matrix.arch }} (one job)
-    if: (inputs.mode != 'default' && inputs.mode || vars.ZELIUM_BUILD_MODE || 'parts') == 'single'
-    strategy:
-      matrix:
-        arch: ${{ fromJSON(inputs.arch == 'both' && '["x86_64","arm64"]' || format('["{0}"]', inputs.arch)) }}
-      max-parallel: 1
-      fail-fast: true
-    uses: ./.github/workflows/build-single.yml
-    secrets: inherit
-    # Self-hosted: signs nothing, reads the cache's attestations only.
-    permissions:
-      contents: read
-      attestations: read
-    with:
-      arch: ${{ matrix.arch }}
-      runs-on: ${{ inputs.runner || vars.ZELIUM_RUNNER || 'ubuntu-latest' }}
-      zelium-ref: ${{ inputs.zelium-ref }}
-      pgo: ${{ inputs.pgo }}
-      use-cache: ${{ inputs.use-cache }}
 
   # The packages start and work on a GitHub-hosted runner (smoke.yml): the .deb installed, the
   # tarball and the AppImage, each headless with its sandbox. Nothing is released without it.
@@ -178,7 +159,7 @@ jobs:
       contents: write
       actions: read  # the age of earlier runs, whose refs it deletes
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -187,12 +168,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash ./.github/scripts/release-anchor.sh create
 
-  # Only from chained builds: their packages carry build-parts.yml's provenance, which release.sh
-  # requires (GitHub-hosted, this ref and commit); a single-job build's carry none. Only once the
-  # smoke test of every architecture passed.
+  # The packages carry build-parts.yml's provenance, which release.sh requires (GitHub-hosted, this
+  # ref and commit). Only once the smoke test of every architecture passed.
   release:
     name: Create release
-    needs: [parts, single, smoke]
+    needs: [parts, smoke]
     if: >-
       ${{ !cancelled() && github.ref == 'refs/heads/main' && inputs.do-release && inputs.mode != 'release-check' && inputs.zelium-ref == '' && !inputs.repro
       && needs.parts.result == 'success' && needs.smoke.result == 'success' }}
@@ -204,7 +184,7 @@ jobs:
     outputs:
       tag: ${{ steps.release.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           fetch-tags: true

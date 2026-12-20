@@ -58,7 +58,7 @@ jobs:
           echo "Testing the ${ARCH} packages of run ${RUN_ID:-$GITHUB_RUN_ID}" \
             "(https://github.com/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID:-$GITHUB_RUN_ID})"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 

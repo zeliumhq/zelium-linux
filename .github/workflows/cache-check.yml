@@ -45,7 +45,7 @@ jobs:
       sha256: ${{ steps.proxy.outputs.sha256 }}
       commit: ${{ steps.proxy.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
           sparse-checkout: |
@@ -57,8 +57,6 @@ jobs:
 
       - uses: ./.github/actions/reapi-proxy-build
         id: proxy
-        with:
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
 
   check:
     name: Load the manifests
@@ -69,7 +67,7 @@ jobs:
       contents: read
       attestations: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
           sparse-checkout: |

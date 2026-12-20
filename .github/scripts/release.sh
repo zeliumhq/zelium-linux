@@ -87,8 +87,8 @@ fi
 # What gets published is what the package jobs of this run built and build-parts.yml's (or
 # repackage.yml's) attest job signed: provenance from this repository's workflow, this ref and this
 # commit, made on a GitHub-hosted runner, so a file swapped or added on its way through the
-# artifacts stops the release, and so does one attested by any other workflow (build-single.yml
-# attests nothing). Detached signatures (.asc) carry none and need none.
+# artifacts stops the release, and so does one attested by any other workflow. Detached
+# signatures (.asc) carry none and need none.
 signer_workflow="${GITHUB_REPOSITORY}/.github/workflows/${signer}@${GITHUB_REF}"
 verify_attestation() {
     gh attestation verify "$1" --repo "$GITHUB_REPOSITORY" \

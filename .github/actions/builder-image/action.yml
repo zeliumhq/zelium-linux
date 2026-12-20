@@ -1,14 +1,16 @@
 name: Build the builder image
 description: >-
-  Builds docker/build.Dockerfile (zelium-builder:trixie-slim) with the GitHub Actions cache, and
-  sets up Buildx and builds once more after a minute when that fails: Docker Hub (where the
-  buildkit and Debian images come from) refuses a pull now and then.
+  Builds docker/build.Dockerfile (zelium-builder:trixie-slim) with the GitHub Actions cache (a
+  release without it), and sets up Buildx and builds once more after a minute when that fails:
+  Docker Hub (where the buildkit and Debian images come from) refuses a pull now and then.
 
 inputs:
-  export-cache:
-    description: "Save updated builder layers in the GitHub Actions cache"
+  no-cache:
+    description: >-
+      'true' builds every layer from scratch, without reading or writing the GitHub Actions cache
+      (release builds); otherwise cached layers are reused and updated ones saved
     required: false
-    default: "true"
+    default: "false"
   outputs:
     description: >-
       Where the image goes, as docker/build-push-action's outputs: type=docker loads it into
@@ -22,20 +24,21 @@ runs:
     - name: Set up Docker Buildx
       id: buildx
       continue-on-error: true
-      uses: docker/setup-buildx-action@v3
+      uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
     - name: Build and cache Docker image
       id: image
       if: steps.buildx.outcome == 'success'
       continue-on-error: true
-      uses: docker/build-push-action@v5
+      uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
       with:
         context: ./docker
         file: ./docker/build.Dockerfile
         tags: zelium-builder:trixie-slim
         outputs: ${{ inputs.outputs }}
-        cache-from: type=gha
-        cache-to: ${{ inputs.export-cache == 'true' && 'type=gha,mode=max,ignore-error=true' || '' }}
+        no-cache: ${{ inputs.no-cache == 'true' }}
+        cache-from: ${{ inputs.no-cache != 'true' && 'type=gha' || '' }}
+        cache-to: ${{ inputs.no-cache != 'true' && 'type=gha,mode=max,ignore-error=true' || '' }}
 
     - name: Wait a minute
       if: steps.image.outcome != 'success'
@@ -46,15 +49,16 @@ runs:
 
     - name: Set up Docker Buildx again
       if: steps.buildx.outcome != 'success'
-      uses: docker/setup-buildx-action@v3
+      uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
     - name: Build and cache Docker image again
       if: steps.image.outcome != 'success'
-      uses: docker/build-push-action@v5
+      uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
       with:
         context: ./docker
         file: ./docker/build.Dockerfile
         tags: zelium-builder:trixie-slim
         outputs: ${{ inputs.outputs }}
-        cache-from: type=gha
-        cache-to: ${{ inputs.export-cache == 'true' && 'type=gha,mode=max,ignore-error=true' || '' }}
+        no-cache: ${{ inputs.no-cache == 'true' }}
+        cache-from: ${{ inputs.no-cache != 'true' && 'type=gha' || '' }}
+        cache-to: ${{ inputs.no-cache != 'true' && 'type=gha,mode=max,ignore-error=true' || '' }}

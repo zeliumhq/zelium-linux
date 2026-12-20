@@ -120,7 +120,6 @@ one gets `.g<commit>` appended and can't be released.
 |---|---|
 | `build.yml` | The build. Run by hand: architecture, runner, mode, PGO, remote cache, release or not |
 | `build-parts.yml` | Called by `build.yml`: a prepare job, ten chained build jobs of up to 5 h, a package job, and the jobs that sign (below) |
-| `build-single.yml` | Called by `build.yml`: one job that prepares, builds and packages, for self-hosted runners; never released |
 | `repackage.yml` | Packages the build tree a `build.yml` run left behind (its `build-cache-<arch>`) without compiling: [below](#packaging-a-finished-build-again) |
 | `verify.yml` | Prepares the tree without compiling (about 30 min), on pull requests and after `bump.yml` |
 | `smoke.yml` | Starts a build's packages on a fresh GitHub-hosted runner before they are released: [below](#smoke-test) |
@@ -132,21 +131,18 @@ one gets `.g<commit>` appended and can't be released.
 | `flake.yml` | Points the [Nix flake](#nix-and-nixos) at a release of `main` (`nix/sources.json`), once its tarballs' provenance checks out; called by `build.yml` and `repackage.yml` after a release |
 
 The parts mode is Helium's: a GitHub-hosted job stops after 6 h, so each job compiles for 5 h,
-uploads the build directory as an artifact and the next job carries on. The runner, the mode and
-the architectures are inputs of `build.yml`:
+uploads the build directory as an artifact and the next job carries on. Every job runs on a
+GitHub-hosted runner. The runner, the mode and the architectures are inputs of `build.yml`:
 
-- `runner`: a runner label (`ubuntu-latest`, a larger runner's name) or a JSON array of labels
-  (`["self-hosted","linux","x64"]`). Empty uses the `ZELIUM_RUNNER` variable, else `ubuntu-latest`.
-- `mode` defaults to the `ZELIUM_BUILD_MODE` variable or `parts`. Use `parts` for chained jobs
-  or `single` for one self-hosted job of up to 72 h with a read-only cache and no release.
+- `runner`: `ubuntu-latest` (the default), `ubuntu-24.04` or `ubuntu-22.04`.
+- `mode`: `parts` (the default) builds in chained jobs.
   `release-check` runs the chained release path, including verified cache reuse, provenance and smoke
   tests on a standard GitHub runner. It skips GPG signing, tagging and publication even if
   `do-release` is set. Its artifacts cannot be repackaged for publication.
 - `arch`: `x86_64`, `arm64` or `both`. arm64 is cross-compiled on an x86_64 runner.
 - `use-cache`: the [remote compile cache](#build-cache-and-verifying-releases) (on by default).
   Off builds without any cache, and so does any build of a `zelium-ref`.
-- `do-release`: publish a GitHub release when every architecture built, in `parts` mode on
-  `ubuntu-latest`, `ubuntu-24.04` or `ubuntu-22.04` (the only builds whose packages are attested).
+- `do-release`: publish a GitHub release when every architecture built, in `parts` mode.
   The tag is the version, so run `bump.yml` (it moves `revision.txt` past a released version)
   before building again. Nothing is released unless the [smoke test](#smoke-test) of the same
   run passed. The release job makes the tag itself, then the release on it: see
@@ -207,15 +203,15 @@ Secrets (Settings → Secrets and variables → Actions):
 
 | Secret | |
 |---|---|
-| `ZELIUM_REPO_TOKEN` | Required. Reads the private `zeliumhq/zelium`: a fine-grained token with *Contents: read* on that repository (the organization has to allow fine-grained tokens), or a GitHub App token. It is only handed to git for the clone, never written to disk. |
 | `GPG_PRIVATE_KEY` | Optional. Armored private key; the tarball then gets a detached `.asc` signature. Without it the builds are unsigned and still succeed. |
 | `GPG_PASSPHRASE` | Optional, with `GPG_PRIVATE_KEY`. |
-| `ZELIUM_CACHE_ENDPOINT` | Optional, the remote compile cache: `grpcs://HOST:PORT` of the cache server. Without all four the builds run without the cache. |
+| `ZELIUM_CACHE_ENDPOINT` | Optional, the remote compile cache: `grpcs://HOST:PORT` of the cache server. Without all four the builds run without the cache. A build with `use-cache: false` or a `zelium-ref` gets none of the four. |
 | `ZELIUM_CACHE_CA_CERT` | The CA (PEM) that the server's certificate must come from; no other root is trusted. |
 | `ZELIUM_CACHE_CLIENT_CERT` | The client certificate (PEM) the server requires. |
 | `ZELIUM_CACHE_CLIENT_KEY` | Its key. Written to the runner's temporary directory (0600) only until the proxy has read it, before the compile starts, and in a `cache_part` job only for the upload; never mounted into a container. |
 
-Variables (optional): `ZELIUM_RUNNER` and `ZELIUM_BUILD_MODE`, the defaults described above.
+`zeliumhq/zelium` and the Helium repositories it pins are public: the sources are fetched without
+a token.
 
 Settings:
 
@@ -235,8 +231,6 @@ A Chromium official build (ThinLTO, CFI) is heavy for GitHub's standard runners:
 |---|---|---|
 | Standard, private repository | 2 / 7 GB | about 30–40 h, all ten parts |
 | Standard, public repository | 4 / 16 GB | about 15–20 h |
-| Larger runner (paid plans) | 8–64 / 32–256 GB | a few hours, fewer parts |
-| Self-hosted | yours | `single` mode, no 6 h limit |
 
 - GitHub Free gives a private repository's owner 2,000 minutes a month: about one x86_64 build,
   and not always that. Public repositories don't use up minutes.
@@ -257,12 +251,13 @@ A Chromium official build (ThinLTO, CFI) is heavy for GitHub's standard runners:
   apart (`scripts/retry.sh`). A part stops compiling 5 h 15 min into its job at the latest, which
   leaves slow downloads no way to crowd out handing the tree on before the 6 h limit. The builder
   image artifact is kept 3 days, long enough for all ten parts.
-- Releases and `release-check` reuse available builder image layers without waiting for a cache
-  upload. On runners with at least 72 GiB free, they skip the disk cleanup. Each unfinished
-  part still transfers the full tree. On a tight disk, tar removes files as it packs them.
-  When no comparison is due, only packaging inputs travel to the package job. These include the
-  unstripped binaries for the symbols zip, runtime files, locales, icons, GN arguments and release
-  metadata. Builds that can require another link keep their full tree.
+- Releases and `release-check` build the builder image from scratch (`no-cache`), without the
+  layers that other builds keep in the Actions cache, and save none. On runners with at least
+  72 GiB free, they skip the disk cleanup. Each unfinished part still transfers the full tree.
+  On a tight disk, tar removes files as it packs them. When no comparison is due, only packaging
+  inputs travel to the package job. These include the unstripped binaries for the symbols zip,
+  runtime files, locales, icons, GN arguments and release metadata. Builds that can require
+  another link keep their full tree.
 - `setup-swap.sh`, right before each compile,
   tops swap up to 16 GB on runners with less than 32 GB of memory, so that the LTO link of
   `chrome` survives on a 7 GB runner, slowly. The swapfile goes on the runner's temporary disk if
@@ -270,7 +265,7 @@ A Chromium official build (ThinLTO, CFI) is heavy for GitHub's standard runners:
 
 ## Build cache and verifying releases
 
-Builds share their C/C++ compiles through a REAPI cache server (bazel-remote behind strict mTLS),
+Builds share their C/C++ compiles through a REAPI cache server behind strict mTLS,
 which they treat as untrusted storage. Between it and siso runs `reapi-trust-proxy`
 (`tools/reapi-trust-proxy` in zelium). A `proxy` job builds it once per run from zelium's `main`
 (never from a `zelium-ref`) on a GitHub-hosted runner, and every other job runs the downloaded
@@ -305,10 +300,9 @@ from the disk as soon as the proxy has read it, before the compile starts.
   artifact; `cache_part_NN`, a GitHub-hosted job with no build code, checks it against the digest
   the part reported, runs `reapi-trust-proxy inspect` on it, attests it and only then publishes
   it. Only these jobs and `attest` (below) have `id-token: write` and `attestations: write`.
-- Only a chained build of `main` and the pinned zelium on `ubuntu-latest`, `ubuntu-24.04` or
-  `ubuntu-22.04` writes. Other builds of the pinned zelium, and every single-job (self-hosted)
-  build, read what `main` attested and store nothing; a build of a `zelium-ref`, whose code is
-  anyone's, runs without the cache.
+- Only a build of `main` and the pinned zelium writes. Other builds of the pinned zelium read what
+  `main` attested and store nothing; a build of a `zelium-ref`, whose code is anyone's, runs
+  without the cache and without its credentials.
 - siso never executes anything remotely (`-re_exec_enable=false`): a miss, or a hit whose output
   is gone, compiles locally. Each architecture and profile has its own manifest slot,
   `linux-x86_64-official`, `linux-arm64-official`, and `-nopgo` for builds without PGO.

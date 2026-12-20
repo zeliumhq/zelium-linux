@@ -1,0 +1,22 @@
+# Workflows and composite actions pin every action to a full commit SHA (with its tag in a
+# comment), and the Dockerfiles pin Debian's image to a digest: Dependabot proposes the updates.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    # "/" covers .github/workflows; the composite actions are listed on their own.
+    directories:
+      - /
+      - /.github/actions/*
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /docker
+    schedule:
+      interval: weekly
+    groups:
+      debian:
+        patterns: ["*"]

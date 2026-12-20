@@ -11,7 +11,7 @@
 # unpacked the tree with the same mtimes.
 #
 # By default tar deletes each file once it is packed: nothing reads the tree after this (the runner is
-# discarded, a self-hosted one's checkout cleans build/ out), and the disk then never has to hold
+# discarded), and the disk then never has to hold
 # the whole tree and its tarball (several GB more each part) at once, next to the swapfile.
 set -euxo pipefail
 

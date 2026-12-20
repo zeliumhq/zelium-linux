@@ -36,7 +36,7 @@ jobs:
       ref: ${{ steps.bump.outputs.ref }}
     steps:
       - name: Clone repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # The branch as it is now, not github.sha, the commit it was at when the run was queued:
           # a run that waited for another starts from that one's commit.
@@ -44,13 +44,10 @@ jobs:
 
       - name: Check out zelium
         uses: ./.github/actions/sources
-        with:
-          token: ${{ secrets.ZELIUM_REPO_TOKEN }}
 
       - name: Update zelium
         id: bump
         env:
-          ZELIUM_REPO_TOKEN: ${{ secrets.ZELIUM_REPO_TOKEN }}
           ZELIUM_BRANCH: ${{ inputs.zelium-branch }}
           BUMP_PUSH: ${{ inputs.push }}
           GH_TOKEN: ${{ github.token }}
@@ -62,6 +59,5 @@ jobs:
     # Not after a change of revision.txt alone: zelium is what was verified before.
     if: needs.bump.outputs.changed == 'true' && needs.bump.outputs.moved == 'true'
     uses: ./.github/workflows/verify.yml
-    secrets: inherit
     with:
       ref: ${{ needs.bump.outputs.ref }}

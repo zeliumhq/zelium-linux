@@ -1,11 +1,7 @@
 name: Fetch zelium and Helium
-description: Checks out the private zelium submodule and the Helium submodules inside it
+description: Checks out the zelium submodule and the Helium submodules inside it (all public)
 
 inputs:
-  token:
-    description: "A token that can read zeliumhq/zelium (secrets.ZELIUM_REPO_TOKEN)"
-    required: false
-    default: ""
   zelium-ref:
     description: "A branch, tag or commit of zelium to build instead of the pinned one"
     required: false
@@ -17,6 +13,5 @@ runs:
     - name: Check out zelium, helium-linux and helium-chromium
       shell: bash
       env:
-        ZELIUM_REPO_TOKEN: ${{ inputs.token }}
         ZELIUM_REF: ${{ inputs.zelium-ref }}
       run: bash ./.github/scripts/fetch-sources.sh

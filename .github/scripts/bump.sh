@@ -15,7 +15,7 @@
 # current branch, on top of it when it moved during the run. Expects the submodules checked out
 # (fetch-sources.sh), the push credentials that actions/checkout leaves and GH_TOKEN.
 #
-#   ZELIUM_REPO_TOKEN=... ZELIUM_BRANCH=main BUMP_PUSH=false bump.sh
+#   ZELIUM_BRANCH=main BUMP_PUSH=false bump.sh
 #
 # Writes changed=true|false, moved=true|false (whether zelium moved), version=<version> and
 # ref=<branch> to GITHUB_OUTPUT.
@@ -37,14 +37,8 @@ if [ "$current" = HEAD ]; then
     current="${GITHUB_REF_NAME:?not on a branch}"
 fi
 
-# git for zeliumhq/zelium only; the token stays out of this repository's own pushes.
-zgit() {
-    GIT_TERMINAL_PROMPT=0 \
-    GIT_CONFIG_COUNT=1 \
-    GIT_CONFIG_KEY_0="url.https://x-access-token:${ZELIUM_REPO_TOKEN:?}@github.com/.insteadOf" \
-    GIT_CONFIG_VALUE_0="https://github.com/" \
-        git "$@"
-}
+# zeliumhq/zelium is public: fetching it needs no token, and git never waits for one.
+export GIT_TERMINAL_PROMPT=0
 
 bot_git() {
     git -c user.name='github-actions[bot]' \
@@ -90,13 +84,13 @@ fi
 old_revision=$((10#$old_revision))
 old_version="${old_helium}-z${old_revision}"
 
-retry zgit -C zelium fetch --depth 1 origin "refs/heads/${branch}"
+retry git -C zelium fetch --depth 1 origin "refs/heads/${branch}"
 new_commit="$(git -C zelium rev-parse FETCH_HEAD)"
 
 new_helium="$old_helium"
 if [ "$new_commit" != "$old_commit" ]; then
     git -C zelium checkout --force --detach FETCH_HEAD
-    retry zgit -C zelium submodule update --init --recursive --force --depth 1
+    retry git -C zelium submodule update --init --recursive --force --depth 1
     new_helium="$(helium_version)"
 fi
 

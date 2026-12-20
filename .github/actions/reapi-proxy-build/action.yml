@@ -6,11 +6,6 @@ description: >-
   run the downloaded binary only if its SHA-256 is this action's sha256 output, which no other job
   can change. See .github/scripts/reapi-cache.sh.
 
-inputs:
-  zelium-token:
-    description: "A token that can read zeliumhq/zelium, where the proxy's code comes from"
-    required: true
-
 outputs:
   sha256:
     description: "SHA-256 of the uploaded binary; empty when it couldn't be built or uploaded"
@@ -24,12 +19,10 @@ runs:
   steps:
     - name: Fetch reapi-trust-proxy
       shell: bash
-      env:
-        ZELIUM_REPO_TOKEN: ${{ inputs.zelium-token }}
       run: bash ./.github/scripts/reapi-cache.sh fetch
 
     - name: Set up Go
-      uses: actions/setup-go@v7
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version-file: ${{ runner.temp }}/zelium-reapi-build/src/tools/reapi-trust-proxy/go.mod
         # Nothing from the Actions cache goes into the proxy (a branch's cache could reach it):

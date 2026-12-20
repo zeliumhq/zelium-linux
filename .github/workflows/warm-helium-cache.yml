@@ -1,8 +1,8 @@
 name: Warm up the cache for a Helium release
 
 # Fills the remote compile cache for a new Helium before zelium is ported to it, so that the
-# official build that follows starts warm (docs/warm-up.md). A Cloudflare Worker dispatches it when
-# imputnet/helium-linux publishes a release; it can be run by hand as well.
+# official build that follows starts warm (docs/warm-up.md). It is dispatched when
+# imputnet/helium-linux publishes a release, and can be run by hand as well.
 #
 # prep prepares the tree as the official build does, with the zelium commit this repository pins
 # and helium-linux at the release: Helium's patches, then zelium's patches file by file at
@@ -140,7 +140,7 @@ jobs:
       sha256: ${{ steps.proxy.outputs.sha256 }}
       commit: ${{ steps.proxy.outputs.commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
           sparse-checkout: |
@@ -152,8 +152,6 @@ jobs:
 
       - uses: ./.github/actions/reapi-proxy-build
         id: proxy
-        with:
-          zelium-token: ${{ secrets.ZELIUM_REPO_TOKEN }}
 
       - name: Require the proxy
         if: steps.proxy.outputs.sha256 == ''
@@ -173,13 +171,12 @@ jobs:
       key: ${{ steps.version.outputs.key }}
     steps:
       - name: Clone repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
       - name: Check out zelium (pinned) and Helium ${{ needs.check.outputs.tag }}
         env:
-          ZELIUM_REPO_TOKEN: ${{ secrets.ZELIUM_REPO_TOKEN }}
           TAG: ${{ needs.check.outputs.tag }}
           COMMIT: ${{ needs.check.outputs.commit }}
         run: bash ./.github/scripts/warm-sources.sh "$TAG" "$COMMIT"
@@ -328,7 +325,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
           sparse-checkout: |
@@ -412,7 +409,7 @@ jobs:
       contents: read
       actions: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
           sparse-checkout: |

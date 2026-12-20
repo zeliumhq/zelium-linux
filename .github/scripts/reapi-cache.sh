@@ -65,7 +65,7 @@ summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
 
 # The only manifests a build trusts: attested by build-parts.yml (the reusable workflow holding the
 # cache_part jobs, not build.yml that calls it) on this repository's main branch, on a
-# GitHub-hosted runner. build-single.yml (self-hosted runners) never writes the cache.
+# GitHub-hosted runner.
 trusted_repo=zeliumhq/zelium-linux
 trusted_ref=refs/heads/main
 signer_workflow=build-parts.yml
@@ -117,15 +117,6 @@ mask_endpoint() {
     if [ -n "$host" ] && [ "$host" != "$hostport" ]; then
         echo "::add-mask::${host}"
     fi
-}
-
-# git for zeliumhq/zelium: the token goes to git through the environment only.
-zgit() {
-    GIT_TERMINAL_PROMPT=0 \
-    GIT_CONFIG_COUNT=1 \
-    GIT_CONFIG_KEY_0="url.https://x-access-token:${ZELIUM_REPO_TOKEN:?}@github.com/.insteadOf" \
-    GIT_CONFIG_VALUE_0="https://github.com/" \
-        git "$@"
 }
 
 sha256_of() {
@@ -247,9 +238,9 @@ cmd_check() {
 
 __clone() {
     rm -rf "${proxy_build}/src"
-    zgit clone --quiet --depth 1 --filter=blob:none --sparse --branch "$proxy_branch" \
-            "https://github.com/${proxy_repo}.git" "${proxy_build}/src" \
-        && zgit -C "${proxy_build}/src" sparse-checkout set "$proxy_path"
+    GIT_TERMINAL_PROMPT=0 git clone --quiet --depth 1 --filter=blob:none --sparse \
+            --branch "$proxy_branch" "https://github.com/${proxy_repo}.git" "${proxy_build}/src" \
+        && GIT_TERMINAL_PROMPT=0 git -C "${proxy_build}/src" sparse-checkout set "$proxy_path"
 }
 
 cmd_fetch() {

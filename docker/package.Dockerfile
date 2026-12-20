@@ -1,15 +1,16 @@
 # Packaging image: AppImage (appimagetool), .deb (debbuild), stripping and signing.
 # From helium-linux's docker/package.Dockerfile; appimagetool is fetched from its fixed release URL
-# instead of through the GitHub API, which rate-limits shared runner IPs.
-FROM debian:trixie-slim
+# instead of through the GitHub API, which rate-limits shared runner IPs. The base is pinned like
+# build.Dockerfile's, without an apt upgrade.
+FROM debian:trixie-slim@sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747
 
 ARG UID=1000
 ARG GID=$UID
 
-## Set deb to non-interactive mode and upgrade packages; a download that fails is tried 5 times
+## Set deb to non-interactive mode; a download that fails is tried 5 times
 RUN echo 'debconf debconf/frontend select Noninteractive' | debconf-set-selections && export DEBIAN_FRONTEND=noninteractive
 RUN echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries
-RUN apt -y update && apt -y upgrade
+RUN apt -y update
 
 ## Install system dependencies
 RUN apt -y install binutils elfutils desktop-file-utils dpkg dpkg-dev fakeroot file git imagemagick wget xz-utils pv curl jq python3 zip zsync gnupg perl make liblocale-gettext-perl
@@ -56,16 +57,21 @@ RUN mv /usr/bin/appimagetool-$(uname -m).AppImage /usr/bin/appimagetool
 RUN chmod +x /usr/bin/appimagetool
 
 ## appimagetool downloads the AppImage runtime from GitHub each time it runs, without retrying, at
-## the very end of a day-long build. Fetch it here instead (docker-package.sh retries the image
-## build) for both architectures; scripts/package.sh hands it over with --runtime-file. The same
-## continuous release that appimagetool would fetch.
+## the very end of a day-long build, and takes whatever type2-runtime's moving "continuous" release
+## holds. Fetch a dated release here instead (docker-package.sh retries the image build), for both
+## architectures, and check each file's SHA-256 (the release's own digests, and its files verify
+## against type2-runtime's signing key); scripts/package.sh hands it over with --runtime-file.
+ARG TYPE2_RUNTIME_RELEASE=20251108
 RUN mkdir -p /opt/appimage-runtime && for arch in x86_64 aarch64; do \
         curl --fail --location --retry 5 --retry-all-errors --retry-delay 10 \
             -o /opt/appimage-runtime/runtime-$arch \
-            https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-$arch \
-        && [ "$(head -c 4 /opt/appimage-runtime/runtime-$arch | od -An -tx1 | tr -d ' \n')" = 7f454c46 ] \
+            https://github.com/AppImage/type2-runtime/releases/download/${TYPE2_RUNTIME_RELEASE}/runtime-$arch \
         || exit 1; \
     done
+RUN cat <<EOF | (cd /opt/appimage-runtime; sha256sum -c --strict)
+    2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime-x86_64
+    00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444  runtime-aarch64
+EOF
 
 # create builder user
 RUN if ! getent group "${GID}" >/dev/null; then \
