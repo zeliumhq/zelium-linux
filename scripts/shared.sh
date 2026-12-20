@@ -29,8 +29,23 @@ fi
 
 __zelium_shared_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 
-# shellcheck source=scripts/retry.sh
-. "${__zelium_shared_dir}/retry.sh"
+# A command of zelium's CI package (scripts/zelium-ci.sh): retry, gn-args, siso-flags, warm, ...
+zelium_ci() {
+    bash "${__zelium_shared_dir}/zelium-ci.sh" "$@"
+}
+
+# Its ci/ directory, for Python that imports zelium_ci.
+zelium_ci_dir() {
+    echo "${ZELIUM_CI:-$(cd "${__zelium_shared_dir}/.." >/dev/null 2>&1 && pwd)/zelium/ci}"
+}
+
+# zelium_ci retry COMMAND...: tried until it succeeds, RETRY_TIMES times at most (default 4),
+# 30 s, 60 s, 90 s... apart. For network operations, which fail now and then on a CI runner
+# without anything being wrong: one dropped connection shouldn't end a build that runs for a day.
+# COMMAND finds the number of its attempt in RETRY_ATTEMPT.
+retry_command() {
+    zelium_ci retry --attempts "${RETRY_TIMES:-4}" --linear --delay 30 -- "$@"
+}
 
 # Helium's tools import their own modules; keep __pycache__ out of the submodules.
 export PYTHONDONTWRITEBYTECODE=1
@@ -84,15 +99,19 @@ check_sources() {
     done
 }
 
-# One try at Helium's downloads.py retrieve (see retry). It runs curl once per file and stops at
-# the first network error, keeping the file's start as <file>.partial for the next run to resume
-# (curl -C -). Chromium's tarballs take gigabytes, so that is worth a few tries; the tries after
-# the first start from scratch, since a server that ignores ranges refuses every resume.
+# Helium's downloads.py retrieve, tried again when it fails (retry_command). It runs curl once per
+# file and stops at the first network error, keeping the file's start as <file>.partial for the
+# next run to resume (curl -C -). Chromium's tarballs take gigabytes, so that is worth a few tries;
+# the tries after the first start from scratch, since a server that ignores ranges refuses every
+# resume.
 __retrieve() {
-    if [ "${RETRY_ATTEMPT:-1}" -gt 1 ]; then
-        rm -f "${_dl_cache}"/*.partial
-    fi
-    python3 "${_main_repo}/utils/downloads.py" retrieve -c "${_dl_cache}" "$@"
+    # shellcheck disable=SC2016  # expanded by the inner bash, on each attempt
+    retry_command bash -c '
+        if [ "${RETRY_ATTEMPT:-1}" -gt 1 ]; then
+            rm -f "$1"/*.partial
+        fi
+        exec python3 "$2/utils/downloads.py" retrieve -c "$1" "${@:3}"
+    ' _ "${_dl_cache}" "${_main_repo}" "$@"
 }
 
 fetch_sources() {
@@ -103,12 +122,12 @@ fetch_sources() {
         return 0
     fi
 
-    retry __retrieve -i "${_main_repo}/downloads.ini" "${_platform_dir}/downloads.ini" || return
+    __retrieve -i "${_main_repo}/downloads.ini" "${_platform_dir}/downloads.ini" || return
     python3 "${_main_repo}/utils/downloads.py" unpack \
         -i "${_main_repo}/downloads.ini" "${_platform_dir}/downloads.ini" -c "${_dl_cache}" \
         "${_src_dir}" || return
 
-    retry __retrieve -i "${_main_repo}/deps.ini" || return
+    __retrieve -i "${_main_repo}/deps.ini" || return
     python3 "${_main_repo}/utils/downloads.py" unpack \
         -i "${_main_repo}/deps.ini" -c "${_dl_cache}" "${_src_dir}" || return
 
@@ -229,22 +248,23 @@ __is_profdata() {
     [ -s "$1" ] && [ "$(head -c 8 "$1" | od -An -tx1 | tr -d ' \n')" = ff6c70726f666981 ]
 }
 
-# One try at Helium's PGO profile (see retry). pgo_profile.py tries three times within seconds,
-# then prints that the profile "could not be fetched" and exits 0, just as it exits 0 when Helium
-# has no profile for this Chromium; only the first is worth another try. Neither is a crash of the
-# script: the caller falls back to Google's profile then, as before.
+# Helium's PGO profile, tried again when it fails (retry_command). pgo_profile.py tries three
+# times within seconds, then prints that the profile "could not be fetched" and exits 0, just as
+# it exits 0 when Helium has no profile for this Chromium; only the first is worth another try.
+# Neither is a crash of the script: the caller falls back to Google's profile then, as before.
 __helium_pgo_profile() {
-    local output
-
-    if ! output="$(python3 "${_main_repo}/utils/pgo_profile.py" "$@" 2>&1)"; then
+    # shellcheck disable=SC2016  # expanded by the inner bash, on each attempt
+    retry_command bash -c '
+        if ! output="$(python3 "$1/utils/pgo_profile.py" "${@:2}" 2>&1)"; then
+            echo "$output"
+            echo "Helium'"'"'s pgo_profile.py failed"
+            exit 0
+        fi
         echo "$output"
-        echo "Helium's pgo_profile.py failed"
-        return 0
-    fi
-    echo "$output"
-    case "$output" in
-        *'could not be fetched'*) return 1 ;;
-    esac
+        case "$output" in
+            *"could not be fetched"*) exit 1 ;;
+        esac
+    ' _ "${_main_repo}" "$@"
 }
 
 # The PGO profile of a with_pgo=true build, the first of:
@@ -273,7 +293,7 @@ fetch_pgo_profile() {
     esac
 
     # A network error shouldn't swap Google's profile in for Helium's: a few tries, minutes apart.
-    RETRY_TIMES=3 retry __helium_pgo_profile --id "$helium_id" -o "${_src_dir}/${_pgo_profile}" \
+    RETRY_TIMES=3 __helium_pgo_profile --id "$helium_id" -o "${_src_dir}/${_pgo_profile}" \
         || true
     if __is_profdata "${_src_dir}/${_pgo_profile}"; then
         _pgo_data_path="${_pgo_profile}"
@@ -324,8 +344,8 @@ write_gn_args() {
     } > "${computed}"
 
     mkdir -p "${_out_dir}"
-    # Later files override earlier ones.
-    python3 "${_root_dir}/scripts/merge_gn_args.py" \
+    # Later files override earlier ones; an arg moves to where its final value came from.
+    zelium_ci gn-args --platform linux \
         "${_main_repo}/flags.gn" \
         "${_platform_dir}/flags.linux.gn" \
         "${_root_dir}/flags.zelium.gn" \
@@ -412,7 +432,7 @@ prepare_tree() {
 #
 # A tree of a Helium release that zelium doesn't pin yet, prepared as close to the one that
 # zelium's build of it will compile as can be done before anyone ports zelium to it: the same
-# steps as prepare_tree, with zelium's patches applied file by file (scripts/warm_patches.py)
+# steps as prepare_tree, with zelium's patches applied file by file (zelium_ci's `warm apply`)
 # instead of all or nothing. Every compile whose inputs come out the same as in that build is
 # then a cache hit for it. A step that only fails because zelium isn't ported yet (the branding,
 # the translations) warns and goes on; neither changes a compile. The report of what went in is
@@ -428,30 +448,30 @@ __warm_gn_ok() {
 
 # zelium into the tree: all the files whose patches apply, then, when gn gen fails with them,
 # all but the build files, then nothing. Before the domain substitution, which zelium's patches
-# don't know about; warm_patches.py keeps Helium's copies until then, so revert puts them back.
+# don't know about; `warm apply` keeps Helium's copies until then, so `warm revert` puts them back.
 warm_zelium() {
     local state="${_build_dir}/warm-state" report="${_build_dir}/warm-report.json"
-    local tool="${_root_dir}/scripts/warm_patches.py"
 
     if [ -f "${_src_dir}/.zelium-warm.stamp" ]; then
         return 0
     fi
     rm -rf "$state"
 
-    python3 "$tool" apply "${_src_dir}" "${_zelium_dir}" "$state" "$report" || return
+    zelium_ci warm apply "${_src_dir}" --zelium "${_zelium_dir}" --state "$state" \
+        --report "$report" || return
     if __warm_gn_ok; then
         echo "full" > "${_build_dir}/warm-variant"
     else
         __annotate warning "warm-up: gn gen fails with zelium's patches that apply; trying" \
             "again without zelium's changes to build files"
-        python3 "$tool" revert "${_src_dir}" "$state" || return
-        python3 "$tool" apply "${_src_dir}" "${_zelium_dir}" "$state" "$report" --no-build-files \
-            || return
+        zelium_ci warm revert "${_src_dir}" "$state" || return
+        zelium_ci warm apply "${_src_dir}" --zelium "${_zelium_dir}" --state "$state" \
+            --report "$report" --no-build-files || return
         if __warm_gn_ok; then
             echo "no-build-files" > "${_build_dir}/warm-variant"
         else
             __annotate warning "warm-up: gn gen fails even so; warming Helium without zelium"
-            python3 "$tool" revert "${_src_dir}" "$state" || return
+            zelium_ci warm revert "${_src_dir}" "$state" || return
             rm -f "$report"
             __warm_gn_ok || return
             echo "helium" > "${_build_dir}/warm-variant"
@@ -483,44 +503,31 @@ prepare_tree_warm() {
     write_release_info || return
 }
 
-# siso's flags for the remote compile cache, in the array _siso_flags. Only a tree generated with
-# use_remoteexec=true (_use_remoteexec=true, see write_gn_args) gets any:
+# siso's flags for the remote compile cache, in the array _siso_flags (zelium_ci's `siso-flags`):
+# none unless the tree was generated with use_remoteexec=true (_use_remoteexec=true, see
+# write_gn_args). Then
 #   _reapi=read|write, _reapi_address=IP:PORT, IP the private address of the Docker bridge's
 #   gateway on the runner
-#       Cache only, against reapi-trust-proxy (.github/actions/reapi-cache-start): siso looks its
-#       remote rules (the C/C++ compiles) up there and never executes remotely, so a miss, or a hit
-#       whose blob is gone or fails its SHA-256 check, builds locally. Outputs come down when a
-#       step hits (output_local_strategy=full), which is where that fallback works. write also
-#       stores what this build compiles.
+#       Cache only, against reapi-trust-proxy (zelium's `cache run`): siso looks its remote rules
+#       (the C/C++ compiles) up there and never executes remotely, so a miss, or a hit whose blob
+#       is gone or fails its SHA-256 check, builds locally. write also stores what this build
+#       compiles.
 #   neither: no cache, everything local (--offline).
-# Both get an empty -project: with use_remoteexec, autoninja takes siso's RBE project from
-# build/config/siso/.sisoenv, which Chromium's tarball sets to Google's rbe-chrome-untrusted, and
-# refuses to build with it outside Google; without a project siso doesn't look for Google
-# credentials either.
+# Both get an empty -project, so that siso neither takes Chromium's RBE project from
+# build/config/siso/.sisoenv nor looks for Google credentials.
 siso_cache_flags() {
-    _siso_flags=()
-    if ! grep -qE '^use_remoteexec *= *true' "${_out_dir}/args.gn" 2>/dev/null; then
-        return 0
-    fi
+    local mode="${_reapi:-off}" flags address=()
 
-    _siso_flags+=(-project=)
-    case "${_reapi:-}" in
-        read|write)
-            if ! [[ "${_reapi_address:-}" =~ ^(10\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}:[0-9]+$ ]]; then
-                echo "_reapi_address must be a private IPv4 address and port, not '${_reapi_address:-}'" >&2
-                return 1
-            fi
-            _siso_flags+=(-reapi_address="${_reapi_address}" -reapi_instance=default_instance
-                          -reapi_insecure -re_exec_enable=false -output_local_strategy=full
-                          -config=zelium-generators)
-            if [ "$_reapi" = write ]; then
-                _siso_flags+=(-re_cache_enable_write)
-            fi
-            ;;
-        *)
-            _siso_flags+=(--offline)
-            ;;
+    case "$mode" in
+        read|write) address=(--address "${_reapi_address:-}") ;;
+        *) mode=off ;;
     esac
+    flags="$(zelium_ci siso-flags --platform linux --mode "$mode" "${address[@]}" \
+        --args-gn "${_out_dir}/args.gn")" || return
+    _siso_flags=()
+    if [ -n "$flags" ]; then
+        mapfile -t _siso_flags <<< "$flags"
+    fi
     echo "siso cache flags: ${_siso_flags[*]}"
 }
 

@@ -1,22 +1,35 @@
 #!/bin/bash
-# Creates the GitHub release of a build from its packages.
+# Checks a build's packages with the gate that every release passes, and with PUBLISH=true
+# releases them on GitHub.
 #
 #   release.sh INFO_DIR FILES_DIR
 #
 # INFO_DIR holds the release info of each architecture (build/release.env, written by
 # scripts/shared.sh and read here as data only, see scripts/release-env.sh); FILES_DIR the
-# AppImages, tarballs and .debs. The tag is zelium's version, such as 0.23.0.1-z1, on the commit
-# of this repository that was built. Every file must carry the build provenance that
-# build-parts.yml's attest job signed in this run, on a GitHub-hosted runner (gh attestation
-# verify); SIGNER_WORKFLOW=repackage.yml for the packages of repackage.yml, which packaged the tree
-# of build run BUILD_RUN_ID again. Needs GH_TOKEN with contents: write and attestations: read, and
-# the repository's history and tags (actions/checkout with fetch-depth: 0).
+# AppImages (with their .zsync), tarballs (with their .asc when signed) and .debs. The tag is
+# zelium's version, such as 0.23.0.1-z1, on the commit of this repository that was built.
+#
+# The gate is zelium's `release verify-packages` (ci/zelium_ci/release.py), the same for a release
+# and for a release check: FILES_DIR holds exactly the files of ARCHES, each package's SHA-256 is
+# the one its package job reported as a job output (PRODUCER_SUMS, a file of those sha256sum
+# lines, which no artifact can rewrite), and each carries a build provenance attestation by
+# SIGNER_WORKFLOW (build-parts.yml, or repackage.yml for the packages of repackage.yml, which
+# packaged the tree of build run BUILD_RUN_ID again) on this ref and commit, from a GitHub-hosted
+# runner, made in this run.
+#
+# Environment: ARCHES (x86_64 and/or arm64, space-separated), PRODUCER_SUMS, SIGNED (true: the
+# tarballs carry detached signatures), SIGNER_WORKFLOW, BUILD_RUN_ID, PUBLISH (true releases; else
+# only the gate runs), PRERELEASE, GH_TOKEN (contents: write to publish, attestations: read), and
+# the repository's history and tags (actions/checkout with fetch-depth: 0) for the notes.
 set -euo pipefail
 
-# shellcheck source=scripts/retry.sh
-. "$(dirname "${BASH_SOURCE[0]}")/../../scripts/retry.sh"
+_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=scripts/release-env.sh
-. "$(dirname "${BASH_SOURCE[0]}")/../../scripts/release-env.sh"
+. "${_root}/scripts/release-env.sh"
+
+zelium_ci() {
+    bash "${_root}/scripts/zelium-ci.sh" "$@"
+}
 
 info_dir="$1"
 files_dir="$2"
@@ -31,11 +44,21 @@ if [ "$signer" = repackage.yml ] && ! [[ "$build_run_id" =~ ^[0-9]+$ ]]; then
     echo "::error::repackage.yml's packages need BUILD_RUN_ID, the run that built them"
     exit 1
 fi
+if [ ! -s "${PRODUCER_SUMS:-}" ]; then
+    echo "::error::no checksums from the package jobs (PRODUCER_SUMS)"
+    exit 1
+fi
+arches=()
+read -r -a arches <<< "${ARCHES:-}"
+if [ ${#arches[@]} -eq 0 ]; then
+    echo "::error::no architectures (ARCHES)"
+    exit 1
+fi
 
 shopt -s nullglob
 infos=("$info_dir"/*.env)
-if [ ${#infos[@]} -eq 0 ]; then
-    echo "::error::no release info in $info_dir"
+if [ ${#infos[@]} -ne ${#arches[@]} ]; then
+    echo "::error::${#infos[@]} release info files in ${info_dir} for ${#arches[@]} architectures"
     exit 1
 fi
 
@@ -60,52 +83,24 @@ if [ "${ZELIUM_PINNED}" != true ]; then
     exit 1
 fi
 
-tag="${ZELIUM_VERSION}"
-if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-    echo "::error::release $tag exists already; bump revision.txt (the bump workflow does) and build again"
-    exit 1
+tag="$(zelium_ci release tag --platform linux --version "$ZELIUM_VERSION")"
+
+gate=(--platform linux --dir "$files_dir" --tag "$tag" --producer-sums "$PRODUCER_SUMS"
+      --signer-workflow "$signer" --run-id "$GITHUB_RUN_ID")
+for arch in "${arches[@]}"; do
+    gate+=(--arch "$arch")
+done
+if [ "${SIGNED:-false}" = true ]; then
+    gate+=(--signed)
 fi
-# A tag without a release is taken over only when it is on this very commit: an earlier attempt of
-# this job made it, or someone did by hand after GitHub refused this job the tag (below).
-tag_commit() {
-    git ls-remote --tags origin "refs/tags/$1" "refs/tags/$1^{}" \
-        | awk '{ sha = $1 } /\^\{\}$/ { peeled = $1 } END { print (peeled != "" ? peeled : sha) }'
-}
-existing="$(tag_commit "$tag")"
-if [ -n "$existing" ] && [ "$existing" != "$GITHUB_SHA" ]; then
-    echo "::error::tag $tag exists already, on ${existing}, not this build's ${GITHUB_SHA}; bump" \
-        "revision.txt (the bump workflow does) and build again"
-    exit 1
+zelium_ci release verify-packages "${gate[@]}" > /dev/null
+
+if [ "${PUBLISH:-false}" != true ]; then
+    echo "The packages of ${tag} passed the release gate; nothing is published"
+    exit 0
 fi
 
 files=("$files_dir"/*)
-if [ ${#files[@]} -eq 0 ]; then
-    echo "::error::no packages in $files_dir"
-    exit 1
-fi
-
-# What gets published is what the package jobs of this run built and build-parts.yml's (or
-# repackage.yml's) attest job signed: provenance from this repository's workflow, this ref and this
-# commit, made on a GitHub-hosted runner, so a file swapped or added on its way through the
-# artifacts stops the release, and so does one attested by any other workflow. Detached
-# signatures (.asc) carry none and need none.
-signer_workflow="${GITHUB_REPOSITORY}/.github/workflows/${signer}@${GITHUB_REF}"
-verify_attestation() {
-    gh attestation verify "$1" --repo "$GITHUB_REPOSITORY" \
-        --signer-workflow "$signer_workflow" --deny-self-hosted-runners \
-        --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" > /dev/null
-}
-for file in "${files[@]}"; do
-    case "$file" in
-        *.asc) continue ;;
-    esac
-    if ! RETRY_TIMES=3 retry verify_attestation "$file"; then
-        echo "::error::$(basename "$file") has no build provenance attestation by" \
-            "${signer_workflow} at ${GITHUB_SHA:0:12} on a GitHub-hosted runner; not releasing it"
-        exit 1
-    fi
-    echo "attested: $(basename "$file")"
-done
 
 # The file a user would most likely check, for the example in the notes.
 example="$(basename "${files[0]}")"
@@ -115,16 +110,12 @@ for file in "${files[@]}"; do
     esac
 done
 
-(cd "$files_dir" && sha256sum -- * > SHA256SUMS)
+(cd "$files_dir" && sha256sum -- * > "${RUNNER_TEMP}/SHA256SUMS")
 ls -la "$files_dir"
 
 run_url="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 zelium_url="https://github.com/zeliumhq/zelium"
 prev_tag="$(git describe --tags --abbrev=0 --exclude "$tag" 2>/dev/null || true)"
-signed=no
-for file in "${files[@]}"; do
-    case "$file" in *.asc) signed=yes;; esac
-done
 
 {
     echo "Zelium ${ZELIUM_VERSION} for Linux, on Helium ${HELIUM_VERSION} (Chromium ${CHROMIUM_VERSION})."
@@ -158,24 +149,13 @@ done
     echo "- \`zelium-*_linux.tar.xz\`: unpack it and run \`./zelium\`."
     echo "- \`zelium-bin_*.deb\`: for Debian and Ubuntu; installs to /opt/zelium."
     echo "- \`SHA256SUMS\`: checksums of all of them."
-    if [ "$signed" = no ]; then
+    if [ "${SIGNED:-false}" != true ]; then
         echo
         echo "This build is not signed."
     fi
     echo
-    echo "### Build verification"
-    echo
-    echo "Every AppImage, tarball and .deb has a"
-    echo "[build provenance attestation](https://github.com/${GITHUB_REPOSITORY}/attestations) (SLSA v1,"
-    echo "signed through Sigstore by the GitHub Actions run that built it, on GitHub-hosted runners)."
-    echo "Check a download with the [GitHub CLI](https://cli.github.com/):"
-    echo
-    echo '```sh'
-    echo "gh attestation verify ${example} --repo ${GITHUB_REPOSITORY} \\"
-    echo "    --signer-workflow ${signer_workflow} \\"
-    echo "    --deny-self-hosted-runners --source-ref ${GITHUB_REF} --source-digest ${GITHUB_SHA}"
-    echo '```'
-    echo
+    zelium_ci release notes --signer-workflow "$signer" --example "$example" \
+        --run-url "$run_url" --kinds 'AppImage, tarball and .deb'
     echo "Compiler outputs that came from the remote build cache were checked against their SHA-256"
     echo "digests, and only cache entries attested by this repository's \`main\` were used: see"
     echo "[the README](https://github.com/${GITHUB_REPOSITORY}#build-cache-and-verifying-releases)."
@@ -186,57 +166,11 @@ done
     else
         echo "Built by [this run](${run_url})."
     fi
-} | tee release-notes.md
+} | tee "${RUNNER_TEMP}/release-notes.md"
 
-args=(--title "Zelium ${ZELIUM_VERSION}" --notes-file release-notes.md --verify-tag)
-if [ "${PRERELEASE:-true}" = true ]; then
-    args+=(--prerelease)
-fi
-
-# The tag first, then the release on it. GitHub refuses GITHUB_TOKEN a new ref on a commit whose
-# .github/workflows differ from main's, unless a branch or another ref that is not a tag points at
-# that commit (release-anchor.sh, which build.yml and repackage.yml run at their start, makes
-# one). Without it, after main's workflows changed during the build, a person makes the tag.
-make_tag() {
-    local out
-    [ "$(tag_commit "$tag")" != "$GITHUB_SHA" ] || return 0
-    if out="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${tag}" \
-        -f "sha=${GITHUB_SHA}" 2>&1)"; then
-        echo "tagged ${GITHUB_SHA} as ${tag}"
-        return 0
-    fi
-    echo "$out"
-    if [[ "$out" == *"HTTP 403"*"Resource not accessible by integration"* ]]; then
-        changed="$(git fetch -q origin main && git diff --name-only "$GITHUB_SHA" FETCH_HEAD \
-            -- .github/workflows | tr '\n' ' ' || true)"
-        echo "::error::GitHub refused this job the tag ${tag} on ${GITHUB_SHA} (HTTP 403):" \
-            "main's .github/workflows differ from this commit's (${changed:-?}), and no" \
-            "refs/zelium-builds/${GITHUB_RUN_ID} points at it. Make the tag with a token that may" \
-            "change workflows, then re-run this job: gh api -X POST" \
-            "repos/${GITHUB_REPOSITORY}/git/refs -f ref=refs/tags/${tag} -f sha=${GITHUB_SHA}"
-        exit 1
-    fi
-    return 1
-}
-RETRY_TIMES=3 retry make_tag
-
-# gh keeps the release a draft until all its files are up and deletes that draft when an upload
-# fails, so a failed attempt can simply be repeated. A release with the tag that is there before
-# an attempt was left by an earlier one (its cleanup failed too): that needs a person.
-create_release() {
-    if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-        echo "::error::an earlier attempt left release $tag behind; delete it and re-run this job"
-        exit 1
-    fi
-    gh release create "$tag" -R "$GITHUB_REPOSITORY" "${args[@]}" "${files[@]}" \
-        "$files_dir/SHA256SUMS"
-}
-
-RETRY_TIMES=3 retry create_release
-
-# The tag is there: the run's anchor has done its job.
-bash "$(dirname "${BASH_SOURCE[0]}")/release-anchor.sh" delete \
-    || echo "::warning::could not delete refs/zelium-builds/${GITHUB_RUN_ID}"
-
-# For the flake job that follows (flake.yml), which points the Nix flake at this release.
-echo "tag=${tag}" >> "${GITHUB_OUTPUT:-/dev/null}"
+# The tag (on this commit, through the run's anchor when main's workflows changed meanwhile), then
+# the release on it; an existing release of the tag, or the tag on another commit, stops it. The
+# anchor is deleted once the release is out.
+zelium_ci release publish "${files[@]}" "${RUNNER_TEMP}/SHA256SUMS" --tag "$tag" \
+    --title "Zelium ${ZELIUM_VERSION}" --notes-file "${RUNNER_TEMP}/release-notes.md" \
+    --prerelease "${PRERELEASE:-true}" --anchor-run-id "$GITHUB_RUN_ID"

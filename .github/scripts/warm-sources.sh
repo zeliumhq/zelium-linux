@@ -12,8 +12,11 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
-# shellcheck source=scripts/retry.sh
-. scripts/retry.sh
+# COMMAND, tried again when it fails: RETRY_TIMES times at most (default 4), 30 s, 60 s, 90 s...
+# apart (zelium's `retry`).
+retry() {
+    bash scripts/zelium-ci.sh retry --linear --delay 30 -- "$@"
+}
 
 tag="${1:?usage: warm-sources.sh TAG COMMIT}"
 commit="${2:?usage: warm-sources.sh TAG COMMIT}"
@@ -33,12 +36,9 @@ retry git submodule update --init --force --depth 1 zelium
 
 # helium-linux at the release, in place of the submodule zelium pins.
 platform=zelium/helium-linux
-__clone_platform() {
-    rm -rf "$platform"
-    git clone --quiet --depth 1 --branch "$tag" https://github.com/imputnet/helium-linux.git \
-        "$platform"
-}
-retry __clone_platform
+# shellcheck disable=SC2016  # expanded by the inner bash, on each attempt
+retry bash -c 'rm -rf "$2" && exec git clone --quiet --depth 1 --branch "$1" \
+    https://github.com/imputnet/helium-linux.git "$2"' _ "$tag" "$platform"
 have="$(git -C "$platform" rev-parse HEAD)"
 if [ "$have" != "$commit" ]; then
     echo "::error::helium-linux's tag ${tag} is at ${have} now, not at ${commit} as when the" \

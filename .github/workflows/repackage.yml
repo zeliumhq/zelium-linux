@@ -10,7 +10,9 @@ name: Package a finished build
 # check-build-run.sh finds the run to be one that build.yml itself would release: build.yml on
 # main, at a commit of main, every job on a GitHub-hosted runner of the labels build-parts.yml
 # signs on, and the pinned zelium; and this workflow runs on main. The release then verifies
-# repackage.yml's attestations instead of build-parts.yml's.
+# repackage.yml's attestations instead of build-parts.yml's, with the same gate (zelium's `release
+# verify-packages`). The package job checks the run's artifact against the SHA-256 that GitHub
+# recorded for it when the run uploaded it.
 
 on:
   workflow_dispatch:
@@ -60,12 +62,16 @@ jobs:
     outputs:
       head-sha: ${{ steps.check.outputs.head-sha }}
       trusted: ${{ steps.check.outputs.trusted }}
+      artifact-id: ${{ steps.check.outputs.artifact-id }}
+      artifact-sha256: ${{ steps.check.outputs.artifact-sha256 }}
     steps:
       # The history, to check that the run's commit is one of main.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
           fetch-depth: 0
+
+      - uses: ./.github/actions/zelium-ci
 
       - name: Check the build run
         id: check
@@ -98,6 +104,8 @@ jobs:
         id: package
         with:
           run-id: ${{ inputs.run-id }}
+          artifact-id: ${{ needs.source.outputs.artifact-id }}
+          artifact-sha256: ${{ needs.source.outputs.artifact-sha256 }}
           github-token: ${{ github.token }}
           gpg-private-key: ${{ needs.source.outputs.trusted == 'true' && secrets.GPG_PRIVATE_KEY || '' }}
           gpg-passphrase: ${{ needs.source.outputs.trusted == 'true' && secrets.GPG_PASSPHRASE || '' }}
@@ -158,7 +166,7 @@ jobs:
       arch: ${{ inputs.arch }}
 
   # A ref on this commit that lets the release job tag it with the run's token even after main's
-  # workflows changed (.github/scripts/release-anchor.sh).
+  # workflows changed (zelium's `release anchor`).
   anchor:
     name: Hold the commit for the release
     if: inputs.do-release
@@ -172,10 +180,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: ./.github/actions/zelium-ci
+
       - name: Point refs/zelium-builds/${{ github.run_id }} at this commit
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash ./.github/scripts/release-anchor.sh create
+        run: python3 "$ZELIUM_CI/zelium_ci" release anchor create
 
   release:
     name: Create release
@@ -193,6 +203,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0
           fetch-tags: true
 
@@ -200,6 +211,10 @@ jobs:
         id: release
         with:
           token: ${{ github.token }}
+          arches: ${{ inputs.arch }}
+          producer-sums: ${{ needs.package.outputs.checksums }}
+          signed: ${{ secrets.GPG_PRIVATE_KEY != '' }}
+          publish: "true"
           prerelease: ${{ inputs.prerelease }}
           signer-workflow: repackage.yml
           build-run-id: ${{ inputs.run-id }}

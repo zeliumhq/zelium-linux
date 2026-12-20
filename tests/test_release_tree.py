@@ -1,5 +1,6 @@
 """Exercise the actual build-tree handoff on a small Chromium output directory."""
 
+import ipaddress
 import os
 from pathlib import Path
 import shutil
@@ -8,6 +9,17 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+# The proxy's address in a build: the gateway of Docker's default bridge network, 172.17/16.
+DOCKER_BRIDGE = ipaddress.IPv4Network((172 << 24 | 17 << 16, 16))
+BRIDGE = f'{DOCKER_BRIDGE[1]}:4000'
+
+
+def ci_package():
+    """zelium's ci/ directory (ZELIUM_CI, else the submodule's), or None"""
+    for candidate in (os.environ.get('ZELIUM_CI'), ROOT / 'zelium/ci'):
+        if candidate and (Path(candidate) / 'zelium_ci/__main__.py').is_file():
+            return str(candidate)
+    return None
 
 
 class ReleaseTreeTest(unittest.TestCase):
@@ -23,8 +35,8 @@ class ReleaseTreeTest(unittest.TestCase):
         self.build = self.root / 'build'
         self.out = self.build / 'src/out/Default'
         self.out.mkdir(parents=True)
-        self.env = dict(os.environ, ARCH='x86_64', COLD_LINK='true',
-                        RELEASE_BUILD='true', BUILD_STATUS='completed', THINLTO_CHECK='always')
+        self.env = dict(os.environ, ARCH='x86_64', RELEASE_BUILD='true', BUILD_STATUS='completed')
+        self.env.pop('RELINK', None)
         self.obj = self.out / 'obj/main.o'
         self.obj.parent.mkdir()
         self.obj.write_bytes(b'object')
@@ -44,9 +56,9 @@ class ReleaseTreeTest(unittest.TestCase):
         (self.out / browser).chmod(0o755)
         return paths
 
-    def run_script(self, name, success=True):
-        outcome = subprocess.run(['bash', f'.github/scripts/{name}-cache.sh'], cwd=self.root,
-                                 env=self.env, capture_output=True, text=True)
+    def run_script(self, name, success=True, args=()):
+        outcome = subprocess.run(['bash', f'.github/scripts/{name}-cache.sh', *args],
+                                 cwd=self.root, env=self.env, capture_output=True, text=True)
         self.assertEqual(outcome.returncode == 0, success, outcome.stderr)
 
     def transfer(self):
@@ -55,19 +67,22 @@ class ReleaseTreeTest(unittest.TestCase):
             shutil.rmtree(self.build)
         self.run_script('import')
 
-    def test_parallel_readers_finish_before_cleanup_and_attestation(self):
-        workflows = ROOT / '.github/workflows'
-        parts = (workflows / 'build-parts.yml').read_text()
-        check = parts.split('  thinlto_check:', 1)[1].split('  package:', 1)[0]
-        self.assertIn('needs: [proxy, thinlto_plan]', check)
-        self.assertNotIn('needs.package', check)
-        self.assertNotIn('actions: write', check)
-        self.assertNotIn('delete-artifacts', (workflows / 'thinlto-check.yml').read_text())
-        for name in ('cleanup', 'attest'):
-            job = parts.split(f'  {name}:', 1)[1].split('    runs-on:', 1)[0]
-            self.assertIn('needs: [package, thinlto_plan, thinlto_check]', job)
-            self.assertIn("needs.package.result == 'success'", job)
-            self.assertIn("needs.thinlto_check.result == 'success'", job)
+    def test_archive_path_arguments(self):
+        # The build composite packs into the directory it hashes and uploads, and unpacks the
+        # archive it checked from where it downloaded it.
+        self.env['RELEASE_BUILD'] = 'false'
+        archive = self.root / 'tree-out/build-cache-x86_64.tar.zst'
+        self.run_script('export', args=[str(archive)])
+        self.assertTrue(archive.is_file())
+        self.assertFalse((self.root / '.github/cache').exists())
+        if self.build.exists():
+            shutil.rmtree(self.build)
+        moved = self.root / 'tree-in/build-cache-x86_64.tar.zst'
+        moved.parent.mkdir()
+        archive.rename(moved)
+        self.run_script('import', args=[str(moved)])
+        self.assertFalse(moved.exists())
+        self.assertEqual(self.obj.stat().st_mtime_ns, 1234567890123456789)
 
     def test_release(self):
         expected = self.inputs()
@@ -81,16 +96,10 @@ class ReleaseTreeTest(unittest.TestCase):
         self.assertTrue(os.access(self.out / 'zelium', os.X_OK))
 
     def test_release_with_cached_link_and_no_comparison(self):
-        self.env.update(COLD_LINK='false', THINLTO_CHECK='never')
+        self.env.update(RELINK='false')
         self.inputs()
         self.transfer()
         self.assertTrue((self.out / 'zelium').exists())
-        self.assertFalse(self.obj.exists())
-
-    def test_cache_miss_needs_no_comparison(self):
-        self.env.update(COLD_LINK='false', LINK_BASE='cold')
-        self.inputs()
-        self.transfer()
         self.assertFalse(self.obj.exists())
 
     def test_older_tree_without_icons(self):
@@ -101,7 +110,7 @@ class ReleaseTreeTest(unittest.TestCase):
 
     def test_resume_and_relink_keep_objects(self):
         for overrides in ({'BUILD_STATUS': ''}, {'BUILD_STATUS': 'running'},
-                          {'COLD_LINK': 'false'}, {'RELEASE_BUILD': 'false'}):
+                          {'RELINK': 'true'}, {'RELEASE_BUILD': 'false'}):
             with self.subTest(overrides=overrides):
                 original = self.env
                 self.env = dict(original, **overrides)
@@ -146,36 +155,49 @@ class ReleaseTreeTest(unittest.TestCase):
                 marker.unlink(missing_ok=True)
 
 
-class ReleaseLinkTest(unittest.TestCase):
+class SisoFlagsTest(unittest.TestCase):
+    """siso_cache_flags (scripts/shared.sh) through zelium's `siso-flags`"""
+
+    def flags(self, args_gn, **env):
+        ci = ci_package()
+        if ci is None:
+            self.skipTest("zelium's CI package is not checked out (ZELIUM_CI)")
+        with tempfile.TemporaryDirectory() as out:
+            (Path(out) / 'args.gn').write_text(args_gn)
+            return subprocess.check_output(
+                ['bash', '-ec', 'source scripts/shared.sh; siso_cache_flags; '
+                 'printf "%s\\n" "${_siso_flags[@]}"'],
+                cwd=ROOT, text=True, env=dict(os.environ, _out_dir=out, ZELIUM_CI=ci, **env))
+
     def test_generator_cache_only_with_proxy(self):
-        script = (ROOT / 'scripts/shared.sh').read_text()
-        flags = script.split('siso_cache_flags() {', 1)[1].split('\n}', 1)[0]
-        proxy = flags.split('read|write)', 1)[1].split(';;', 1)[0]
+        proxy = self.flags('use_remoteexec=true\n', _reapi='read',
+                           _reapi_address=BRIDGE)
         self.assertIn('-config=zelium-generators', proxy)
         self.assertIn('-re_exec_enable=false', proxy)
+        self.assertIn(f'-reapi_address={BRIDGE}', proxy)
+        self.assertNotIn('-re_cache_enable_write', proxy)
+        offline = self.flags('use_remoteexec=true\n', _reapi='')
+        self.assertIn('--offline', offline)
+        self.assertNotIn('-config=', offline)
+
+    def test_no_flags_without_remoteexec(self):
+        flags = self.flags('use_remoteexec=false\n', _reapi='write',
+                           _reapi_address=BRIDGE)
+        self.assertEqual(flags.split('siso cache flags:', 1)[1].strip(), '')
+
+    def test_address_must_be_private(self):
+        ci = ci_package()
+        if ci is None:
+            self.skipTest("zelium's CI package is not checked out (ZELIUM_CI)")
         with tempfile.TemporaryDirectory() as out:
             (Path(out) / 'args.gn').write_text('use_remoteexec=true\n')
-            offline = subprocess.check_output(
-                ['bash', '-ec', 'source scripts/shared.sh; siso_cache_flags'],
-                cwd=ROOT, text=True, env=dict(os.environ, _out_dir=out, _reapi=''))
-            self.assertIn('--offline', offline)
-            self.assertNotIn('-config=', offline)
+            outcome = subprocess.run(
+                ['bash', '-ec', 'source scripts/shared.sh; siso_cache_flags'], cwd=ROOT,
+                capture_output=True, text=True,
+                env=dict(os.environ, _out_dir=out, ZELIUM_CI=ci, _reapi='read',
+                         _reapi_address='8.8.8.8:4000'))
+            self.assertNotEqual(outcome.returncode, 0)
 
-    def test_comparison_requires_a_restored_archive(self):
-        plan = ROOT / '.github/scripts/thinlto-plan.sh'
-        for base, policy, args, expected in (
-                ('cold', 'always', [], 'false'), ('a' * 64, 'always', [], 'true'),
-                ('b' * 64, 'never', [], 'false'), ('', 'always', ['--schedule'], 'true')):
-            with self.subTest(base=base, policy=policy, args=args), tempfile.TemporaryDirectory() as tmp:
-                output = Path(tmp) / 'outputs'
-                env = dict(os.environ, THINLTO_BASE=base, THINLTO_CHECK=policy,
-                           GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=os.devnull)
-                subprocess.run(['bash', str(plan), *args], env=env, check=True, capture_output=True)
-                self.assertEqual(output.read_text().strip(), f'check={expected}')
 
-    def test_signing_is_separate_from_cache_selection(self):
-        parts = (ROOT / '.github/workflows/build-parts.yml').read_text()
-        self.assertEqual(parts.count("inputs.release-build && !inputs.repro && !inputs.release-check"), 2)
-        self.assertIn("needs.thinlto_plan.outputs.check == 'true' && needs.thinlto_check.result == 'success'", parts)
-        self.assertIn("needs.thinlto_plan.outputs.check == 'false' && needs.thinlto_plan.outputs.base != ''", parts)
-        self.assertIn("inputs.cold-link || inputs.repro", parts)
+if __name__ == '__main__':
+    unittest.main()

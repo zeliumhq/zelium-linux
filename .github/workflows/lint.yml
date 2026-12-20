@@ -1,6 +1,7 @@
 name: Lint and test
 
-# The unit tests of the CI and build scripts (tests/, scripts/tests/), and actionlint on the
+# The unit tests of the CI and build scripts (tests/, against zelium's CI package of the pinned
+# zelium), the check that build-parts.yml is what zelium's `chain` writes, and actionlint on the
 # workflows (with shellcheck on their run: scripts, as the runner image has it). Fast and without
 # secrets: on every pull request and every push to main.
 
@@ -31,11 +32,18 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: ./.github/actions/zelium-ci
+
       - name: tests/
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v
 
-      - name: scripts/tests/
-        run: python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
+      # build-parts.yml is written by zelium's ci/zelium_ci/chain.py, with the action pins of the
+      # other workflows and actions: change chain.py and write it again, never edit it here.
+      - name: build-parts.yml is chain.py's
+        run: >-
+          python3 "$ZELIUM_CI/zelium_ci" chain --platform linux
+          --output .github/workflows/build-parts.yml
+          --pins '.github/workflows/*.yml' --pins '.github/actions/*/action.yml' --check
 
   actionlint:
     name: actionlint

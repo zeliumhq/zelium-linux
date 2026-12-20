@@ -1,5 +1,10 @@
 #!/bin/bash
-# Packs the build directory into .github/cache/build-cache-$ARCH.tar.zst for the next job.
+# Packs the build directory for the next job.
+#
+#   export-cache.sh ARCHIVE
+#
+# writes ARCHIVE (build-cache-$ARCH.tar.zst in the directory the build composite uploads and
+# hashes; .github/cache/build-cache-$ARCH.tar.zst without an argument).
 #
 # siso keeps the build's state in out/Default/.siso_fs_state, with every file's mtime in
 # nanoseconds, and forgets an output (so it builds it again) whose mtime on disk no longer
@@ -16,7 +21,7 @@
 set -euxo pipefail
 
 _base_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && cd ../.. && pwd)"
-_cache_tar="${_base_dir}/.github/cache/build-cache-$ARCH.tar.zst"
+_cache_tar="${1:-${_base_dir}/.github/cache/build-cache-$ARCH.tar.zst}"
 _marker="build/.mtime-marker"
 
 cd "$_base_dir"
@@ -31,12 +36,12 @@ rm -f "$_marker" "$_marker.mtime"
 : > "$_marker"
 find "$_marker" -maxdepth 0 -printf '%T@\n' > "$_marker.mtime"
 
-# A scheduled link comparison still needs the full tree. Otherwise the release
-# package job only needs runtime files, even when the link reused cached objects.
+# The thinlto_check job links again in the whole tree (RELINK=true: the build linked with a
+# restored ThinLTO cache, and the plan compares it). Otherwise the release's package job only
+# needs the runtime files, even when the link reused cached objects.
 paths=(build)
 options=(--remove-files)
-if [[ "${RELEASE_BUILD:-}" = true && ( "${COLD_LINK:-}" = true ||
-        "${LINK_BASE:-}" = cold || "${THINLTO_CHECK:-}" = never ) ]]; then
+if [ "${RELEASE_BUILD:-}" = true ] && [ "${RELINK:-}" != true ]; then
     if [ "${BUILD_STATUS:-}" = completed ]; then
         out=build/src/out/Default
         for parent in build/src build/src/out "$out" "$out/locales"; do

@@ -27,9 +27,7 @@ fi
 
 # The image fetches Debian's packages, debbuild, appimagetool and the AppImage runtime, at the end
 # of a day-long build in CI: a network error gets more tries (the layers that worked are cached).
-# shellcheck source=scripts/retry.sh
-. "${_root_dir}/scripts/retry.sh"
-retry docker buildx build --load -t "${_image}" -f "${_root_dir}/docker/package.Dockerfile" \
+bash "${_root_dir}/scripts/zelium-ci.sh" retry --linear --delay 30 -- docker buildx build --load -t "${_image}" -f "${_root_dir}/docker/package.Dockerfile" \
     "${_docker_image_args[@]}" "${_root_dir}/docker"
 
 # Every file in the packages gets one time, SOURCE_DATE_EPOCH, so that packaging the same build

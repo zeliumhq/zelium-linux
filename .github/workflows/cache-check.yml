@@ -1,7 +1,7 @@
 name: Check the cache's manifests
 
-# Starts the remote compile cache exactly as a build part does (reapi-cache-start, read mode) and
-# stops it again, without compiling anything: shows whether a slot's manifest and, with
+# Starts the remote compile cache exactly as a build part does (zelium's `cache run`, read mode)
+# around a command that compiles nothing: shows whether a slot's manifest and, with
 # warm-key, the cache warm-up's manifests for that Helium (docs/warm-up.md) verify and load. A
 # dry run of the official build's cache path, and a check before building on a warm-up.
 
@@ -35,50 +35,14 @@ env:
   ARCH: x86_64
 
 jobs:
-  proxy:
-    name: Build the cache proxy
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    outputs:
-      sha256: ${{ steps.proxy.outputs.sha256 }}
-      commit: ${{ steps.proxy.outputs.commit }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            /.github/actions/reapi-proxy-build/
-            /.github/actions/upload-artifact/
-            /.github/scripts/reapi-cache.sh
-            /scripts/retry.sh
-          sparse-checkout-cone-mode: false
-
-      - uses: ./.github/actions/reapi-proxy-build
-        id: proxy
-
   check:
     name: Load the manifests
-    needs: proxy
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
       attestations: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            /.github/actions/reapi-cache-start/
-            /.github/actions/reapi-cache-stop/
-            /.github/actions/download-artifact/
-            /.github/actions/upload-artifact/
-            /.github/scripts/reapi-cache.sh
-            /scripts/retry.sh
-          sparse-checkout-cone-mode: false
-
       - name: Check the inputs
         env:
           KEY: ${{ inputs.warm-key }}
@@ -88,28 +52,33 @@ jobs:
             exit 1
           fi
 
-      - name: Start the remote cache
-        id: cache
-        uses: ./.github/actions/reapi-cache-start
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          mode: read
-          slot: ${{ inputs.slot }}
-          proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
-          proxy-commit: ${{ needs.proxy.outputs.commit }}
-          warm-key: ${{ inputs.warm-key }}
-          endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          persist-credentials: false
+          submodules: true
 
-      - name: Stop the remote cache
-        if: ${{ always() && steps.cache.outputs.mode == 'read' }}
-        uses: ./.github/actions/reapi-cache-stop
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          build-ok: "false"
+          go-version-file: zelium/tools/reapi-trust-proxy/go.mod
+          cache: false
+
+      - name: Start and stop the remote cache
+        id: cache
+        env:
+          SLOT: ${{ inputs.slot }}
+          KEY: ${{ inputs.warm-key }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: >-
+          python3 zelium/ci/zelium_ci cache run --platform linux --mode read --slot "$SLOT"
+          ${KEY:+--warm-key "$KEY"} --zelium-root zelium -- true
 
       - name: Require the cache
-        if: steps.cache.outputs.mode != 'read'
+        if: steps.cache.outputs.cache-mode != 'read'
+        env:
+          MODE: ${{ steps.cache.outputs.cache-mode }}
         run: |
-          echo "::error::reapi-trust-proxy did not start (see above)"
+          echo "::error::reapi-trust-proxy did not start in read mode ('${MODE}'; see above)"
           exit 1

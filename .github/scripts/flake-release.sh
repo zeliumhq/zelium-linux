@@ -16,8 +16,13 @@
 # commit comes after that one.
 set -euo pipefail
 
-# shellcheck source=scripts/retry.sh
-. "$(dirname "${BASH_SOURCE[0]}")/../../scripts/retry.sh"
+_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+# COMMAND, tried again when it fails: RETRY_TIMES times at most (default 4), 30 s, 60 s, 90 s...
+# apart (zelium's `retry`).
+retry() {
+    bash "${_root}/scripts/zelium-ci.sh" retry --linear --delay 30 -- "$@"
+}
 
 tag="${1:-}"
 signer="${2:-build-parts.yml}"
@@ -58,11 +63,6 @@ retry gh release download "$tag" -R "$GITHUB_REPOSITORY" -D "$dir" --clobber \
     -p 'zelium-*_linux.tar.xz' -p SHA256SUMS
 
 signer_workflow="${GITHUB_REPOSITORY}/.github/workflows/${signer}@refs/heads/main"
-verify_attestation() {
-    gh attestation verify "$1" --repo "$GITHUB_REPOSITORY" \
-        --signer-workflow "$signer_workflow" --deny-self-hosted-runners \
-        --source-ref refs/heads/main --source-digest "$commit" > /dev/null
-}
 shopt -s nullglob
 tarballs=("$dir"/zelium-*_linux.tar.xz)
 if [ ${#tarballs[@]} -eq 0 ]; then
@@ -70,7 +70,9 @@ if [ ${#tarballs[@]} -eq 0 ]; then
     exit 1
 fi
 for file in "${tarballs[@]}"; do
-    if ! RETRY_TIMES=3 retry verify_attestation "$file"; then
+    if ! RETRY_TIMES=3 retry gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$signer_workflow" --deny-self-hosted-runners \
+            --source-ref refs/heads/main --source-digest "$commit" > /dev/null; then
         echo "::error::$(basename "$file") has no build provenance attestation by" \
             "${signer_workflow} at ${commit:0:12} on a GitHub-hosted runner; not pointing the flake at it"
         exit 1
@@ -101,15 +103,15 @@ git -c user.name='github-actions[bot]' \
     commit --quiet -m "nix: point the flake at ${tag}" -m "The tarballs of release ${tag}, attested by ${signer} at ${commit:0:12}."
 
 # main may have moved on during a build of a day: the commit goes on top of it.
-push() {
+# shellcheck disable=SC2016  # the inner bash's script, run on each attempt
+RETRY_TIMES=3 retry bash -c '
     if git push origin HEAD:refs/heads/main; then
-        return 0
+        exit 0
     fi
     git fetch origin main
     if ! git rebase origin/main; then
         git rebase --abort
     fi
-    return 1
-}
-RETRY_TIMES=3 retry push
+    exit 1
+' 
 echo "the flake points at ${tag}: $(git rev-parse HEAD)"

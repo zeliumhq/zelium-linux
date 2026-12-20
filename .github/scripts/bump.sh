@@ -24,8 +24,11 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 # Network operations are tried again when they fail.
-# shellcheck source=scripts/retry.sh
-. scripts/retry.sh
+# COMMAND, tried again when it fails: RETRY_TIMES times at most (default 4), 30 s, 60 s, 90 s...
+# apart (zelium's `retry`).
+retry() {
+    bash scripts/zelium-ci.sh retry --linear --delay 30 -- "$@"
+}
 
 branch="${ZELIUM_BRANCH:-main}"
 output="${GITHUB_OUTPUT:-/dev/null}"
@@ -53,10 +56,11 @@ helium_version() {
 
 # What is out: remote_tags gets the tags of this repository on origin (git ls-remote: the
 # checkout has none), release_tags the tags of its GitHub releases, drafts included. Both lists
-# succeed when the tag isn't there, so a failure is one of the network and worth another try.
+# succeed when the tag isn't there, so a failure is one of the network and worth another try (a
+# failed attempt's lines only repeat names).
 list_released() {
-    remote_tags="$(git ls-remote --tags origin)" || return
-    release_tags="$(gh api --paginate "repos/${repo}/releases" --jq '.[].tag_name')" || return
+    remote_tags="$(retry git ls-remote --tags origin)" || return
+    release_tags="$(retry gh api --paginate "repos/${repo}/releases" --jq '.[].tag_name')" || return
 }
 
 # The revisions of Helium version $1 that are out, local tags included (one made by hand), lowest
@@ -94,7 +98,7 @@ if [ "$new_commit" != "$old_commit" ]; then
     new_helium="$(helium_version)"
 fi
 
-retry list_released
+list_released
 highest="$(released_revisions "$new_helium" | tail -n 1)"
 highest="${highest:-0}"
 
@@ -154,7 +158,7 @@ push_to_branch() {
         tip="$(git rev-parse FETCH_HEAD)"
         if git merge-base --is-ancestor "$tip" HEAD; then
             # Not behind the branch, so the push failed by itself (the network): again in a while.
-            __retry_note "push to ${current} failed, trying again in $((attempt * 30)) s"
+            echo "::warning::push to ${current} failed, trying again in $((attempt * 30)) s"
             sleep $((attempt * 30))
         elif git diff --quiet "$base" "$tip" -- zelium revision.txt; then
             echo "${current} moved to ${tip:0:12}; putting the bump on top of it"

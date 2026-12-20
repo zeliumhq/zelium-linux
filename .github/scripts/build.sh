@@ -3,24 +3,33 @@
 #
 #   _ci_step=prepare  prepares the tree up to gn gen (needs the submodules)
 #   _ci_step=build    compiles for at most _task_timeout seconds (default 5 h, 0: no limit), then
-#                     stops so the next job can continue; writes status=running|completed to
-#                     GITHUB_OUTPUT
+#                     stops so the next job can continue; reports status=running|completed
 #   _ci_step=all      prepares and compiles in one go, without a time limit
-#   _ci_step=relink   links the browser again (the ThinLTO cache check, thinlto-check.yml)
+#   _ci_step=relink   links the browser (and _relink_targets) again: .github/actions/thinlto-check
 #   _ci_step=prepare-warm, build-warm
 #                     the cache warm-up (docs/warm-up.md): prepare_tree_warm, and compile_warm of
-#                     shard _warm_shard of _warm_shards; writes status=completed|timeout
+#                     shard _warm_shard of _warm_shards; reports status=completed|timeout
 #
 # _with_pgo=false builds without PGO (with it, a missing profile fails the prepare step);
 # _gha_final=true makes running out of time an error. _use_remoteexec=true prepares the tree for
 # the remote compile cache, which _reapi and _reapi_address then point siso at (see
 # siso_cache_flags in scripts/shared.sh).
+#
+# The status goes to the file ZELIUM_CHILD_OUTPUT names: zelium's `cache run`, which runs this
+# build as code the job does not trust, reads it once the build has exited and reports it as the
+# step's output. The build never sees the runner's GITHUB_OUTPUT.
+#
+# ZELIUM_THINLTO_SLOT (with ZELIUM_THINLTO_ARCHIVE, ZELIUM_THINLTO_MARK and HELIUM_KEY): before the
+# compile, the linker's ThinLTO cache archive that `cache run` verified is unpacked into the tree,
+# once per build, and the cache's entries are marked (zelium_ci's thinlto.before_build).
 set -euxo pipefail
 
 # shellcheck source=scripts/shared.sh
 . "/repo/scripts/shared.sh"
 
 setup_environment
+
+_status_file="${ZELIUM_CHILD_OUTPUT:-/dev/null}"
 
 # How siso took over the tree that the job before handed down, and whether it saved its state for
 # the next job; siso logs to the container's /tmp, which is gone once the job ends. In
@@ -44,9 +53,21 @@ siso_state_report() {
     fi
 }
 
+# The linker's ThinLTO cache before a compile (see the top): unpacks the verified archive once per
+# build and marks the entries, or does nothing without ZELIUM_THINLTO_SLOT. Never fails the build.
+thinlto_before_build() {
+    if [ -z "${ZELIUM_THINLTO_SLOT:-}" ]; then
+        return 0
+    fi
+    PYTHONPATH="$(zelium_ci_dir)" python3 -c \
+        'import sys; from zelium_ci import thinlto; thinlto.before_build(sys.argv[1], "linux")' \
+        "$_out_dir" || __annotate warning "ThinLTO cache: not restored or marked"
+}
+
 compile() {
     local timeout_s="$1" rc timed_out=false started="$SECONDS"
 
+    thinlto_before_build
     cd "$_src_dir"
     export SISO_PATH="${_src_dir}/third_party/siso/cipd/siso"
     siso_cache_flags
@@ -75,11 +96,11 @@ compile() {
 
     if [ "$timed_out" = true ] && [ "${_gha_final:-false}" != true ]; then
         echo "Task timed out after ${timeout_s}s; continuing in the next job."
-        echo "status=running" >> "${GITHUB_OUTPUT:-/dev/null}"
+        echo "status=running" >> "$_status_file"
         return 0
     elif [ "$rc" -eq 0 ] && [ -x "${_out_dir}/$(browser_binary)" ] \
             && [ -x "${_out_dir}/chromedriver" ]; then
-        echo "status=completed" >> "${GITHUB_OUTPUT:-/dev/null}"
+        echo "status=completed" >> "$_status_file"
     elif [ "$rc" -eq 0 ]; then
         echo "the build finished, but ${_out_dir}/$(browser_binary) or chromedriver is missing" >&2
         rc=1
@@ -88,23 +109,34 @@ compile() {
     return "$rc"
 }
 
-# The ThinLTO cache check (.github/workflows/thinlto-check.yml): links the browser (zelium, helium
-# before zelium's rename) again in the tree the build handed over, after thinlto_cache.py aside
-# moved its ThinLTO cache and the binary away, so with an empty cache and without the cache server
-# (siso --offline): only the link runs.
+# The ThinLTO cache check (.github/actions/thinlto-check): links the binaries that `thinlto aside`
+# set aside (_relink_targets, names in out/Default; the browser, zelium or helium before zelium's
+# rename, without it) again in the tree the build handed over, with an empty ThinLTO cache and
+# without the cache server (siso --offline): only the links run.
 relink() {
-    local binary
-    binary="$(browser_binary)"
+    local targets=() target
+    read -r -a targets <<< "${_relink_targets:-}"
+    if [ "${#targets[@]}" -eq 0 ]; then
+        targets=("$(browser_binary)")
+    fi
+    for target in "${targets[@]}"; do
+        if ! [[ "$target" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+            echo "not a binary of out/Default: '${target}'" >&2
+            return 1
+        fi
+    done
     cd "$_src_dir"
     export SISO_PATH="${_src_dir}/third_party/siso/cipd/siso"
     unset _reapi _reapi_address
     siso_cache_flags
-    python3 third_party/depot_tools/autoninja.py -C out/Default "${_siso_flags[@]}" "$binary"
+    python3 third_party/depot_tools/autoninja.py -C out/Default "${_siso_flags[@]}" "${targets[@]}"
     siso_state_report
-    if [ ! -x "${_out_dir}/${binary}" ]; then
-        echo "the link wrote no ${_out_dir}/${binary}" >&2
-        return 1
-    fi
+    for target in "${targets[@]}"; do
+        if [ ! -f "${_out_dir}/${target}" ]; then
+            echo "the link wrote no ${_out_dir}/${target}" >&2
+            return 1
+        fi
+    done
 }
 
 # One siso run of the warm-up over the targets in the array _warm_chunk (see compile_warm);
@@ -141,7 +173,7 @@ __warm_chunk() {
 }
 
 # A shard of the cache warm-up (.github/workflows/warm-helium-shard.yml): _warm_shard of
-# _warm_shards of the compiles of chrome and chromedriver (scripts/warm_targets.py), for at most
+# _warm_shards of the compiles of chrome and chromedriver (zelium_ci's `warm pick`), for at most
 # timeout_s seconds. A compile that fails doesn't stop the others (-k 0): a zelium patch that
 # went in without one it needs breaks some compiles, and every other one is still worth its cache
 # entry. The names go to siso in runs of at most 1 MB of arguments. Writes build/warm-shard.json.
@@ -166,8 +198,9 @@ compile_warm() {
 
     # In out/Default, where the graph's paths start.
     "$SISO_PATH" query graph -C out/Default \
-        | (cd out/Default && python3 "${_root_dir}/scripts/warm_targets.py" "$shard" "$shards" \
-            "${_build_dir}/warm-targets.txt" "${_build_dir}/warm-targets.json")
+        | (cd out/Default && zelium_ci warm pick --platform linux \
+            --source-dir . "$shard" "$shards" "${_build_dir}/warm-targets.txt" \
+            "${_build_dir}/warm-targets.json")
     total="$(wc -l < "${_build_dir}/warm-targets.txt")"
 
     _warm_status=completed
@@ -194,7 +227,7 @@ compile_warm() {
         "$_warm_status" "$total" "$_warm_runs" "$_warm_failed_runs" "$((SECONDS))" \
         > "${_build_dir}/warm-shard.json"
     cat "${_build_dir}/warm-shard.json"
-    echo "status=${_warm_status}" >> "${GITHUB_OUTPUT:-/dev/null}"
+    echo "status=${_warm_status}" >> "$_status_file"
 }
 
 case "${_ci_step:-}" in

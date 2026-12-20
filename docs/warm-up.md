@@ -9,8 +9,7 @@ to it, so that the official build of the ported zelium starts warm.
 ```
 new imputnet/helium-linux release
   └─ dispatch warm-helium-cache.yml on main, helium-tag=A.B.C.D
-       check ─┬─ proxy ─────────────┐
-              └─ prep (≈40 min) ────┴─ shard 1..12 (compile ≤ 5 h 15 min, publish) ─ summary, cleanup
+       check ── prep (≈40 min) ── shard 1..12 (compile ≤ 5 h 15 min, publish) ── summary, cleanup
 meanwhile: zelium is ported to the release, then the official build.yml runs on the warm cache
 ```
 
@@ -34,7 +33,8 @@ both). prep builds the tree like the official prepare step (`prepare_tree_warm` 
 - `zelium/helium-linux` replaced by the release's tag, at the commit the check job resolved it to
   (`.github/scripts/warm-sources.sh`).
 
-zelium's patches don't all apply to a new Helium. `scripts/warm_patches.py` applies them file by
+zelium's patches don't all apply to a new Helium. zelium's `warm apply` (`ci/zelium_ci/warm` in
+zelium's CI package) applies them file by
 file: every section of `patches/series` that touches a file, in order, with `--fuzz=0`; when any of
 them fails, the file stays Helium's. zelium's new files (its `chromium/` overlay) are copied where
 Helium has none. If `gn gen` fails with that, it tries again without zelium's changes to build
@@ -56,7 +56,7 @@ the compiles that include a file whose patch didn't apply, or that the port chan
 
 ## Shards
 
-`siso query graph` lists every step; `scripts/warm_targets.py` keeps the closure of `chrome` and
+`siso query graph` lists every step; zelium's `warm pick` keeps the closure of `chrome` and
 `chromedriver`, takes the remote-cacheable compiles (siso's `clang_unix.star` rules: C, C++,
 Objective-C, with clang from `third_party/llvm-build`) and gives each to shard
 `sha256(output path) mod shards + 1`. The split doesn't depend on the order of the graph or on
@@ -79,7 +79,9 @@ compiled.
 
 ## Manifests, signers and slots
 
-Each shard writes through `reapi-trust-proxy` in write mode to its own slot,
+Each shard takes the tree prep reported (its SHA-256, with the builder image's) and writes through
+`reapi-trust-proxy` in write mode (zelium's `cache run`, which builds the proxy in the job) to its
+own slot,
 `linux-x86_64-official.helium-<key>.shard-<n>`, where the key is the Helium version and the first
 12 hex digits of the helium-linux commit it compiled (`0.23.3.1-83f1451d2e01`; the check job's
 summary shows it). It starts from that slot's manifest, so a second run of the same release picks
@@ -95,7 +97,7 @@ gh attestation verify ac.zst --repo zeliumhq/zelium-linux \
 ```
 
 The official build's parts read `HELIUM_VERSION` and `HELIUM_LINUX_COMMIT` from
-`build/release.env` (as data), and `reapi-cache-start` (`WARM_KEY`) pulls the slots
+`build/release.env` (as data), and `cache run` (`--warm-key`) pulls the slots
 `<slot>.helium-<key>.shard-1` to `-16`, verifies each against that signer, and hands the ones that
 pass to the proxy with `-load-ac-slot SLOT=PATH`. The commit in the key means that only a warm-up
 of exactly the Helium the build compiles counts: if the release's tag moves after a warm-up, the
@@ -134,9 +136,9 @@ Everything platform-specific is in four places; the rest carries over as it is:
    tag and checks the commit; the version check after prep compares `release.env`'s
    `HELIUM_VERSION` and the platform commit with the request.
 2. Tree: `prepare_tree_warm` is the platform's prepare step with `zelium_patches` replaced by
-   `warm_zelium` (the `warm_patches.py` call, which is platform-neutral) and branding and
+   `warm_zelium` (zelium's `warm apply`, which is platform-neutral) and branding and
    translations allowed to fail. Keep the platform's PGO, GN args and absolute paths.
-3. Targets: `warm_targets.py` takes the platform's root targets and its remote compile rules and
+3. Targets: `warm pick --platform` takes the platform's root targets and its remote compile rules and
    compiler path (on Windows `clang-cl` and siso's `clang_win.star` rules, `.obj` outputs).
 4. Slots and signer: `<platform slot>.helium-<version>-<commit>.shard-<n>` (the platform
    repository's commit), attested by the platform's

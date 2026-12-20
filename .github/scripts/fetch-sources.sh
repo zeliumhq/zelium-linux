@@ -4,14 +4,18 @@
 # handed to git.
 #
 # ZELIUM_REF, when set, checks out that branch, tag or commit of zelium instead of the pinned one.
-# The fetches are tried again when they fail (scripts/retry.sh): a dropped connection to GitHub
-# shouldn't end a build before it starts.
+# The fetches are tried again when they fail (zelium's `retry`, of the CI package that
+# .github/actions/zelium-ci fetched): a dropped connection to GitHub shouldn't end a build before
+# it starts.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
-# shellcheck source=scripts/retry.sh
-. scripts/retry.sh
+# COMMAND, tried again when it fails: RETRY_TIMES times at most (default 4), 30 s, 60 s, 90 s...
+# apart (zelium's `retry`).
+retry() {
+    bash scripts/zelium-ci.sh retry --linear --delay 30 -- "$@"
+}
 
 export GIT_TERMINAL_PROMPT=0
 

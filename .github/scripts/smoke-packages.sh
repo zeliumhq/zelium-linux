@@ -4,7 +4,7 @@
 #   smoke-packages.sh DIR ARCH
 #
 # DIR holds the run's zelium-*-ARCH.env release info, tarball, AppImage and .deb. Each package is
-# checked for what zelium ships in it and started with .github/scripts/smoke.py:
+# checked for what zelium ships in it and started with zelium's `smoke` (ci/zelium_ci/smoke.py):
 #   1. the .deb, installed with apt (its dependencies resolve) and started as /usr/bin/zelium, with
 #      the sandbox, under the AppArmor profile it installs: Ubuntu 24.04 lets no other program
 #      make the user namespaces the sandbox needs (kernel.apparmor_restrict_unprivileged_userns);
@@ -18,7 +18,7 @@ set -euo pipefail
 dir="$(realpath "$1")"
 arch="$2"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-smoke=("python3" "$root/.github/scripts/smoke.py")
+smoke=(bash "$root/scripts/zelium-ci.sh" smoke)
 summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
 work="${RUNNER_TEMP:-/tmp}/zelium-smoke"
 rm -rf "$work"
@@ -102,11 +102,11 @@ check_layout() {
     done
 }
 
-# run_smoke NAME BROWSER VERSION_PRODUCT [smoke.py arguments]
+# run_smoke NAME BROWSER VERSION_PRODUCT [`smoke` arguments]
 run_smoke() {
     local name="$1" browser="$2" version_product="$3" start status
     shift 3
-    echo "::group::$name: smoke.py"
+    echo "::group::$name: smoke"
     start=$SECONDS
     if "${smoke[@]}" --browser "$browser" --helium-version "$HELIUM_VERSION" \
         --chromium-version "$CHROMIUM_VERSION" --version-flag \

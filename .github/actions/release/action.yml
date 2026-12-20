@@ -1,10 +1,28 @@
-name: Create release
-description: Creates a GitHub release of this repository from the packaged artifacts of the run
+name: Check and create a release
+description: >-
+  Runs zelium's release gate (`release verify-packages`) over the packaged artifacts of the run and,
+  with publish, creates the GitHub release of this repository from them (.github/scripts/release.sh)
 
 inputs:
   token:
-    description: "A token with contents: write on this repository"
+    description: "A token with attestations: read, and contents: write to publish"
     required: true
+  arches:
+    description: "The architectures built: x86_64 and/or arm64, space-separated"
+    required: true
+  producer-sums:
+    description: >-
+      The sha256sum lines of the packages, as the package jobs reported them in their job outputs
+      (build-parts.yml's packages-sha256, of each architecture)
+    required: true
+  signed:
+    description: "'true' when the tarballs must carry their detached GPG signatures"
+    required: false
+    default: "false"
+  publish:
+    description: "'true' creates the release; else only the gate runs (a release check)"
+    required: false
+    default: "false"
   prerelease:
     description: "If 'true', mark the release as a pre-release"
     required: false
@@ -20,46 +38,58 @@ inputs:
 
 outputs:
   tag:
-    description: "The release's tag, zelium's version"
+    description: "The release's tag, zelium's version (when published)"
     value: ${{ steps.create.outputs.tag }}
 
 runs:
   using: composite
   steps:
+    - name: Load zelium's CI package
+      uses: ./.github/actions/zelium-ci
+
     - name: Download release info
       uses: ./.github/actions/download-artifact
       with:
         pattern: zelium-release-info-*
-        path: ./release-info/
+        path: ${{ runner.temp }}/zelium-release-info
         merge-multiple: true
 
     - name: Download AppImage artifacts
       uses: ./.github/actions/download-artifact
       with:
         pattern: zelium-*-AppImage
-        path: ./release/
+        path: ${{ runner.temp }}/zelium-release
         merge-multiple: true
 
     - name: Download tar.xz artifacts
       uses: ./.github/actions/download-artifact
       with:
         pattern: zelium-*-linux
-        path: ./release/
+        path: ${{ runner.temp }}/zelium-release
         merge-multiple: true
 
     - name: Download .deb artifacts
       uses: ./.github/actions/download-artifact
       with:
         pattern: zelium-*-deb
-        path: ./release/
+        path: ${{ runner.temp }}/zelium-release
         merge-multiple: true
 
-    - name: Create release
+    - name: Check and release
       id: create
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
+        ARCHES: ${{ inputs.arches }}
+        SUMS: ${{ inputs.producer-sums }}
+        SIGNED: ${{ inputs.signed }}
+        PUBLISH: ${{ inputs.publish }}
         PRERELEASE: ${{ inputs.prerelease }}
         SIGNER_WORKFLOW: ${{ inputs.signer-workflow }}
         BUILD_RUN_ID: ${{ inputs.build-run-id }}
-      run: bash ./.github/scripts/release.sh ./release-info ./release
+      run: |
+        PRODUCER_SUMS="${RUNNER_TEMP}/zelium-producer-sums.txt"
+        printf '%s\n' "$SUMS" | sed '/^$/d' > "$PRODUCER_SUMS"
+        export PRODUCER_SUMS
+        bash ./.github/scripts/release.sh "${RUNNER_TEMP}/zelium-release-info" \
+          "${RUNNER_TEMP}/zelium-release"

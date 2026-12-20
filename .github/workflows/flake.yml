@@ -60,6 +60,9 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
+      # flake-release.sh tries GitHub's API again with zelium's `retry`.
+      - uses: ./.github/actions/zelium-ci
+
       - name: Point nix/sources.json at the release
         env:
           GH_TOKEN: ${{ github.token }}

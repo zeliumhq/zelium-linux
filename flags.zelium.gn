@@ -1,5 +1,5 @@
 # GN args of zelium's Linux release builds, merged over Helium's flags.gn and helium-linux's
-# flags.linux.gn by scripts/merge_gn_args.py: an arg set here replaces Helium's value.
+# flags.linux.gn by zelium's `gn-args` (ci/zelium_ci): an arg set here replaces Helium's value.
 #
 # Empty on purpose: releases keep Helium's official configuration (is_official_build, ThinLTO,
 # CFI, PGO with Helium's profile or else Google's). zelium's flags.dev.gn is for its development

@@ -2,10 +2,16 @@
 # Unpacks the build directory that the job before packed with export-cache.sh, and checks that
 # the files kept their mtimes to the nanosecond: siso builds every output again whose mtime
 # differs from its state (see export-cache.sh), which would cost this job its 5 hours.
+#
+#   import-cache.sh ARCHIVE
+#
+# ARCHIVE: the tree's archive, which the caller checked against the digest the job before
+# reported (.github/cache/build-cache-$ARCH.tar.zst without an argument). It is deleted once
+# unpacked.
 set -euxo pipefail
 
 _base_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && cd ../.. && pwd)"
-_cache_tar="$_base_dir/.github/cache/build-cache-$ARCH.tar.zst"
+_cache_tar="${1:-$_base_dir/.github/cache/build-cache-$ARCH.tar.zst}"
 _marker="$_base_dir/build/.mtime-marker"
 
 # Only build/: the tarball is the build container's output, and nothing in it may land on the

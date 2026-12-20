@@ -9,11 +9,13 @@ name: Warm up the cache (one shard)
 #
 # Who may do what, as in build-parts.yml:
 # - compile runs the build's code (zelium as this repository pins it, Helium at a release) in the
-#   builder container: contents: read, and attestations: read to check its slot's manifest. It
-#   can't sign anything.
-# - publish (GitHub-hosted, no build code, main only) checks, attests and publishes the manifest
-#   that compile saved. This workflow is the signer the official builds check the warm-up's
-#   manifests against: warm-helium-shard.yml on refs/heads/main, on a GitHub-hosted runner.
+#   builder container, under zelium's `cache run`: contents: read, and attestations: read to check
+#   its slot's manifest. It can't sign anything. It takes the tree the warm-up's prep job reported
+#   (tree-sha256), and hands on the manifest with its SHA-256.
+# - publish (GitHub-hosted, no build code, main only) checks, attests and publishes that manifest
+#   with zelium's CI package of the pinned submodule, as build-parts.yml's cache_part jobs do.
+#   This workflow is the signer the official builds check the warm-up's manifests against:
+#   warm-helium-shard.yml on refs/heads/main, on a GitHub-hosted runner.
 
 defaults:
   run:
@@ -34,15 +36,10 @@ on:
         description: "<Helium version>-<12 hex digits of its helium-linux commit> of the tree"
         required: true
         type: string
-      proxy-sha256:
-        description: "The proxy job's sha256 output"
+      tree-sha256:
+        description: "The prep job's tree-sha256 output: the SHA-256 of its build-cache artifact"
         required: true
         type: string
-      proxy-commit:
-        description: "The proxy job's commit output"
-        required: false
-        type: string
-        default: ""
     secrets:
       ZELIUM_CACHE_ENDPOINT:
         required: true
@@ -59,6 +56,7 @@ permissions:
 env:
   ARCH: x86_64
   WARM_SLOT: linux-x86_64-official.helium-${{ inputs.warm-key }}.shard-${{ inputs.shard }}
+  MANIFEST_ARTIFACT: zelium-cache-manifest-shard-${{ inputs.shard }}
 
 jobs:
   compile:
@@ -69,8 +67,7 @@ jobs:
       contents: read
       attestations: read
     outputs:
-      manifest: ${{ steps.cache-stop.outputs.manifest }}
-      manifest-sha256: ${{ steps.cache-stop.outputs.manifest-sha256 }}
+      manifest-sha256: ${{ steps.manifest-upload.outcome == 'success' && steps.build.outputs.manifest-sha256 || '' }}
       status: ${{ steps.build.outputs.status }}
     steps:
       - name: Note when the job started
@@ -81,6 +78,7 @@ jobs:
           SHARD: ${{ inputs.shard }}
           SHARDS: ${{ inputs.shards }}
           KEY: ${{ inputs.warm-key }}
+          TREE_SHA256: ${{ inputs.tree-sha256 }}
         run: |
           if [ "$GITHUB_REF" != refs/heads/main ]; then
             echo "::error::the cache warm-up runs on main only"
@@ -95,19 +93,18 @@ jobs:
             echo "::error::shard ${SHARD} of ${SHARDS}: need 1 <= shard <= shards <= 16"
             exit 1
           fi
+          if ! [[ "$TREE_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::no tree-sha256 from the prep job"
+            exit 1
+          fi
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - name: Download Docker image
-        uses: ./.github/actions/download-artifact
-        with:
-          name: docker-image-${{ env.ARCH }}
-          path: /tmp
-
-      - name: Load Docker image
-        run: docker load -i /tmp/zelium-builder.tar && rm -f /tmp/zelium-builder.tar
+      - name: Load zelium's CI package
+        id: ci
+        uses: ./.github/actions/zelium-ci
 
       - name: Free up runner space
         run: bash ./.github/scripts/cleanup.sh
@@ -116,42 +113,57 @@ jobs:
         uses: ./.github/actions/download-artifact
         with:
           name: build-cache-${{ env.ARCH }}
-          path: .github/cache/
+          path: ${{ runner.temp }}/zelium-tree-in
+
+      - name: Check the prepared tree
+        env:
+          TREE_SHA256: ${{ inputs.tree-sha256 }}
+        run: >-
+          python3 "$ZELIUM_CI/zelium_ci" artifact verify-set --dir "${RUNNER_TEMP}/zelium-tree-in"
+          --expected-sha256 "$TREE_SHA256"
+
+      - name: Download the builder image
+        uses: ./.github/actions/download-artifact
+        with:
+          name: docker-image-${{ env.ARCH }}
+          path: ${{ runner.temp }}/zelium-image
+
+      - name: Load the builder image
+        run: |
+          image="${RUNNER_TEMP}/zelium-image/zelium-builder.tar"
+          want="$(sed -n 's/^\([0-9a-f]\{64\}\)  zelium-builder\.tar$/\1/p' \
+            "${RUNNER_TEMP}/zelium-tree-in/docker-image.sha256" 2>/dev/null || true)"
+          if [ -z "$want" ]; then
+            echo "::error::the prepared tree names no builder image (docker-image.sha256)"
+            exit 1
+          fi
+          python3 "$ZELIUM_CI/zelium_ci" artifact verify --expected-sha256 "$want" "$image"
+          docker load -i "$image"
+          rm -f "$image"
 
       - name: Import the prepared tree
-        run: bash ./.github/scripts/import-cache.sh
+        run: |
+          bash ./.github/scripts/import-cache.sh \
+            "${RUNNER_TEMP}/zelium-tree-in/build-cache-${ARCH}.tar.zst"
+          rm -rf "${RUNNER_TEMP}/zelium-tree-in"
 
       - name: Add swap
         run: bash ./.github/scripts/setup-swap.sh
 
-      # Its own slot's manifest, which an earlier run of this shard for the same Helium published,
-      # is loaded when warm-helium-shard.yml on main attested it: a re-run picks up where it was.
-      - name: Start the remote cache
-        id: cache
-        uses: ./.github/actions/reapi-cache-start
+      # After cleanup.sh, which deletes the runner's tool cache.
+      - name: Set up Go for reapi-trust-proxy
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          mode: write
-          slot: ${{ env.WARM_SLOT }}
-          signer-workflow: warm-helium-shard.yml
-          proxy-sha256: ${{ inputs.proxy-sha256 }}
-          proxy-commit: ${{ inputs.proxy-commit }}
-          endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          go-version-file: ${{ steps.ci.outputs.root }}/tools/reapi-trust-proxy/go.mod
+          cache: false
 
-      # Compiling without the cache warms nothing.
-      - name: Require the cache
-        if: steps.cache.outputs.mode != 'write'
-        env:
-          MODE: ${{ steps.cache.outputs.mode }}
-        run: |
-          echo "::error::the remote cache did not start in write mode ('${MODE}'); nothing to warm"
-          exit 1
-
-      # As in the official build's parts: siso stops 5 h 15 min into the job at the latest, which
-      # leaves 45 minutes of the 6 hours to stop the proxy and hand its manifest to publish. A
-      # shard that runs out of time succeeds with status=timeout and publishes what it compiled.
+      # Under zelium's `cache run`, as in the official build's parts: its own slot's manifest,
+      # which an earlier run of this shard for the same Helium published, is loaded when
+      # warm-helium-shard.yml on main attested it (a re-run picks up where it was). siso stops
+      # 5 h 15 min into the job at the latest, which leaves 45 minutes of the 6 hours to stop the
+      # proxy and hand its manifest to publish. A shard that runs out of time succeeds with
+      # status=timeout and publishes what it compiled; compiling without the cache in write mode
+      # warms nothing, and build.sh refuses it.
       - name: Compile this shard
         id: build
         env:
@@ -161,28 +173,30 @@ jobs:
           _use_existing_image: true
           _runner_environment: ${{ runner.environment }}
           _use_remoteexec: true
-          _reapi: ${{ steps.cache.outputs.mode }}
-          _reapi_address: ${{ steps.cache.outputs.address }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
         run: |
-          deadline=$((${ZELIUM_JOB_STARTED_AT:-$(date +%s)} + 315 * 60))
-          _task_timeout=$((deadline - $(date +%s)))
-          if [ "$_task_timeout" -gt 18000 ]; then
-            _task_timeout=18000
-          elif [ "$_task_timeout" -lt 60 ]; then
-            _task_timeout=60
-          fi
-          echo "compiling for at most ${_task_timeout} s"
-          export _task_timeout
-          bash ./scripts/docker-build.sh
+          _task_deadline=$((${ZELIUM_JOB_STARTED_AT:-$(date +%s)} + 315 * 60))
+          export _task_deadline
+          python3 "$ZELIUM_CI/zelium_ci" cache run --platform linux --mode write \
+            --slot "$WARM_SLOT" --signer-workflow warm-helium-shard.yml \
+            --zelium-root "$ZELIUM_CI_ROOT" \
+            --manifest-out "${RUNNER_TEMP}/zelium-cache-manifest/ac.new.zst" \
+            --stats-out "${RUNNER_TEMP}/warm-proxy-stats.json" \
+            --address-env _reapi_address --mode-env _reapi --forward-output status \
+            --cwd "$GITHUB_WORKSPACE" -- bash ./scripts/docker-build.sh
 
-      - name: Stop the remote cache
-        id: cache-stop
-        if: ${{ always() && steps.cache.outputs.mode == 'write' }}
-        uses: ./.github/actions/reapi-cache-stop
+      - name: Upload the cache manifest
+        id: manifest-upload
+        if: ${{ !cancelled() && steps.build.outputs.manifest-sha256 != '' }}
+        uses: ./.github/actions/upload-artifact
         with:
-          build-ok: ${{ steps.build.outcome == 'success' }}
-          part: shard-${{ inputs.shard }}
-          stats-out: ${{ runner.temp }}/warm-proxy-stats.json
+          name: ${{ env.MANIFEST_ARTIFACT }}
+          path: ${{ runner.temp }}/zelium-cache-manifest/ac.new.zst
+          retention-days: 1
+          compression-level: 0
 
       # build/ is the container's: read its files without following links, and keep only numbers
       # and known words from them.
@@ -190,7 +204,7 @@ jobs:
         if: always()
         env:
           SHARD: ${{ inputs.shard }}
-          PUBLISH: ${{ steps.cache-stop.outputs.manifest }}
+          PUBLISH: ${{ steps.build.outputs.should-publish }}
         run: |
           mkdir -p "${RUNNER_TEMP}/warm-stats"
           python3 - "${RUNNER_TEMP}/warm-stats/shard-${SHARD}.json" <<'EOF'
@@ -233,13 +247,14 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # The only job here that signs anything: GitHub-hosted, no build code, main only.
+  # The only job here that signs anything: GitHub-hosted, no build code, main only, with zelium's
+  # CI package of the pinned submodule.
   publish:
     name: Publish the cache manifest
     needs: compile
     if: >-
-      ${{ !cancelled() && needs.compile.outputs.manifest == 'true'
-      && inputs.proxy-sha256 != '' && github.ref == 'refs/heads/main' }}
+      ${{ !cancelled() && needs.compile.outputs.manifest-sha256 != ''
+      && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -250,20 +265,47 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-          sparse-checkout: |
-            /.github/actions/reapi-cache-publish/
-            /.github/actions/download-artifact/
-            /.github/scripts/reapi-cache.sh
-            /scripts/retry.sh
-          sparse-checkout-cone-mode: false
-      - uses: ./.github/actions/reapi-cache-publish
+          submodules: true
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          mode: write
-          part: shard-${{ inputs.shard }}
-          slot: ${{ env.WARM_SLOT }}
-          proxy-sha256: ${{ inputs.proxy-sha256 }}
-          manifest-sha256: ${{ needs.compile.outputs.manifest-sha256 }}
-          endpoint: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
-          ca-cert: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
-          client-cert: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
-          client-key: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+          go-version-file: zelium/tools/reapi-trust-proxy/go.mod
+          cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ env.MANIFEST_ARTIFACT }}
+          path: manifest
+      - name: Build reapi-trust-proxy
+        id: proxy
+        run: >-
+          python3 zelium/ci/zelium_ci proxy build
+          --out "$RUNNER_TEMP/zelium-proxy/reapi-trust-proxy" --output sha256 --path-output path
+      # Before the attestation: the manifest the compile job reported, and one the proxy accepts
+      # for the slot. The attestation signs the copy that was checked.
+      - name: Check the manifest
+        id: check
+        env:
+          SHA256: ${{ needs.compile.outputs.manifest-sha256 }}
+          PROXY: ${{ steps.proxy.outputs.path }}
+          PROXY_SHA256: ${{ steps.proxy.outputs.sha256 }}
+        run: >-
+          python3 zelium/ci/zelium_ci cache inspect-manifest --manifest manifest/ac.new.zst
+          --expected-sha256 "$SHA256" --slot "$WARM_SLOT" --mode write
+          --proxy "$PROXY" --proxy-sha256 "$PROXY_SHA256"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ steps.check.outputs.manifest }}
+      # After it, so that a job that finds the new manifest can verify it.
+      - name: Publish the manifest
+        env:
+          SHA256: ${{ needs.compile.outputs.manifest-sha256 }}
+          MANIFEST: ${{ steps.check.outputs.manifest }}
+          PROXY: ${{ steps.proxy.outputs.path }}
+          PROXY_SHA256: ${{ steps.proxy.outputs.sha256 }}
+          ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
+          ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
+          ZELIUM_CACHE_CLIENT_CERT: ${{ secrets.ZELIUM_CACHE_CLIENT_CERT }}
+          ZELIUM_CACHE_CLIENT_KEY: ${{ secrets.ZELIUM_CACHE_CLIENT_KEY }}
+        run: >-
+          python3 zelium/ci/zelium_ci cache publish-manifest --manifest "$MANIFEST"
+          --expected-sha256 "$SHA256" --slot "$WARM_SLOT" --mode write
+          --proxy "$PROXY" --proxy-sha256 "$PROXY_SHA256"

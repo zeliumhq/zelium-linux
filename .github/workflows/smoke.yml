@@ -2,7 +2,7 @@ name: Smoke test
 
 # Starts the packages of a build on a GitHub-hosted runner and checks that they work: the .deb
 # installed, the tarball and the AppImage, each headless with its sandbox
-# (.github/scripts/smoke-packages.sh and smoke.py). build.yml and repackage.yml release nothing that
+# (.github/scripts/smoke-packages.sh and zelium's `smoke`). build.yml and repackage.yml release nothing that
 # fails it. By hand, with run-id, it tests the packages of an earlier run without building again.
 #
 # It runs the build's code with no secret and no write permission.
@@ -61,6 +61,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+
+      - uses: ./.github/actions/zelium-ci
 
       - name: Download the release info
         uses: ./.github/actions/download-artifact

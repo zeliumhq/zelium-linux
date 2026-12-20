@@ -10,6 +10,10 @@ inputs:
 runs:
   using: composite
   steps:
+    # fetch-sources.sh tries the fetches again with zelium's `retry`.
+    - name: Load zelium's CI package
+      uses: ./.github/actions/zelium-ci
+
     - name: Check out zelium, helium-linux and helium-chromium
       shell: bash
       env:

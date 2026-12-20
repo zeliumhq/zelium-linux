@@ -7,6 +7,10 @@
 # Fails when the run is not a finished run of build.yml or has no unexpired build-cache-$ARCH.
 # Writes to $GITHUB_OUTPUT:
 #   head-sha   the commit of this repository the run built
+#   artifact-id, artifact-sha256
+#              build-cache-$ARCH of the run, and the SHA-256 of its zip that GitHub recorded when
+#              the run uploaded it: the package job checks the zip against it before it unpacks
+#              anything
 #   trusted    true only for what build.yml itself would release (the release job of build-parts.yml
 #              checks the same through the provenance of its attest job): this workflow runs on
 #              main; the run was build.yml started on main, at a commit of main; every job of every
@@ -14,11 +18,16 @@
 #              built the pinned zelium (an empty zelium-ref, as the runner logged its inputs before
 #              the first step of the build's prepare job, so before any build code ran)
 # With DO_RELEASE=true, an untrusted run fails the check. Needs GH_TOKEN with actions: read and
-# the history of main (actions/checkout with fetch-depth: 0).
+# the history of main (actions/checkout with fetch-depth: 0), and zelium's CI package
+# (.github/actions/zelium-ci).
 set -euo pipefail
 
-# shellcheck source=scripts/retry.sh
-. "$(dirname "${BASH_SOURCE[0]}")/../../scripts/retry.sh"
+_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+# COMMAND, tried 3 times, 30 and 60 s apart (zelium's `retry`).
+retry3() {
+    bash "${_root}/scripts/zelium-ci.sh" retry --attempts 3 --linear --delay 30 -- "$@"
+}
 
 run_id="${1:-}"
 if ! [[ "$run_id" =~ ^[0-9]+$ ]]; then
@@ -33,11 +42,13 @@ hosted_labels='["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
+# gh api ARGS..., its output in $tmp/out.
 gh_api() {
-    gh api "$@" > "$tmp/out"
+    # shellcheck disable=SC2016  # expanded by the inner bash
+    retry3 bash -c 'exec gh api "${@:2}" > "$1"' _ "$tmp/out" "$@"
 }
 
-RETRY_TIMES=3 retry gh_api "repos/${repo}/actions/runs/${run_id}"
+gh_api "repos/${repo}/actions/runs/${run_id}"
 mv "$tmp/out" "$tmp/run.json"
 run_path="$(jq -r '.path' "$tmp/run.json")"
 run_branch="$(jq -r '.head_branch' "$tmp/run.json")"
@@ -64,18 +75,27 @@ if ! [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]]; then
     exit 1
 fi
 
-RETRY_TIMES=3 retry gh_api --paginate \
+gh_api --paginate \
     "repos/${repo}/actions/runs/${run_id}/artifacts?name=build-cache-${ARCH}&per_page=100" \
     --jq ".artifacts[] | select(.expired == false and .workflow_run.head_sha == \"${head_sha}\")
-          | \"\(.id) \(.size_in_bytes) \(.expires_at)\""
+          | \"\(.id) \(.size_in_bytes) \(.expires_at) \(.digest // \"none\")\""
 if [ ! -s "$tmp/out" ]; then
     echo "::error::run ${run_id} has no build-cache-${ARCH} artifact (any more): it expires a day" \
         "after the last build part, and the run's cleanup job deletes it once packaging worked"
     exit 1
 fi
-read -r artifact_id artifact_size artifact_expires < "$tmp/out"
+if [ "$(wc -l < "$tmp/out")" -ne 1 ]; then
+    echo "::error::run ${run_id} has more than one build-cache-${ARCH} artifact"
+    exit 1
+fi
+read -r artifact_id artifact_size artifact_expires artifact_digest < "$tmp/out"
+artifact_sha256="${artifact_digest#sha256:}"
+if ! [[ "$artifact_id" =~ ^[0-9]+$ ]] || ! [[ "$artifact_sha256" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "::error::build-cache-${ARCH} of run ${run_id} has no SHA-256 digest (${artifact_digest})"
+    exit 1
+fi
 echo "build-cache-${ARCH}: artifact ${artifact_id}, $((artifact_size / 1024 / 1024)) MB," \
-    "expires ${artifact_expires}"
+    "expires ${artifact_expires}, ${artifact_digest}"
 
 # What would make the packages releasable; each reason against is listed.
 reasons=()
@@ -90,7 +110,7 @@ if ! git merge-base --is-ancestor "$head_sha" refs/remotes/origin/main 2>/dev/nu
     reasons+=("${head_sha:0:12} is not a commit of main")
 fi
 
-RETRY_TIMES=3 retry gh_api --paginate \
+gh_api --paginate \
     "repos/${repo}/actions/runs/${run_id}/jobs?filter=all&per_page=100" \
     --jq '.jobs[] | select(.runner_name != null and .runner_name != "")
           | [.id, .name, (.runner_group_name // "none"), (.labels | tojson)] | @tsv'
@@ -102,7 +122,7 @@ while IFS=$'\t' read -r job_id job_name group labels; do
             'length > 0 and all(.[]; IN($hosted[]))' <<< "$labels" >/dev/null; then
         reasons+=("job '${job_name}' ran on ${labels} (runner group ${group}), not on a GitHub-hosted ubuntu runner")
     fi
-    if [ -z "$prep_job" ] && [[ "$job_name" == *" / Prepare the tree" ]]; then
+    if [ -z "$prep_job" ] && [ "$job_name" = "Build ${ARCH} (chained jobs) / Prepare the tree" ]; then
         prep_job="$job_id"
     fi
 done < "$tmp/jobs.tsv"
@@ -114,12 +134,9 @@ zelium_ref='(unknown)'
 if [ -z "$prep_job" ]; then
     reasons+=("the run has no prepare job of build-parts.yml that ran")
 else
-    get_log() {
-        curl -fsSL --retry 3 -H "Authorization: Bearer ${GH_TOKEN}" \
+    if retry3 curl -fsSL --retry 3 -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
-            -o "$tmp/prep.log" "${api}/repos/${repo}/actions/jobs/${prep_job}/logs"
-    }
-    if RETRY_TIMES=3 retry get_log; then
+            -o "$tmp/prep.log" "${api}/repos/${repo}/actions/jobs/${prep_job}/logs"; then
         sed -E -e 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //' -e 's/\x1b\[[0-9;]*m//g' \
                 -e 's/\r$//' "$tmp/prep.log" \
             | sed -n '1,/^Complete job name:/p' > "$tmp/header.txt"
@@ -156,6 +173,8 @@ fi
 {
     echo "head-sha=${head_sha}"
     echo "trusted=${trusted}"
+    echo "artifact-id=${artifact_id}"
+    echo "artifact-sha256=${artifact_sha256}"
 } >> "$GITHUB_OUTPUT"
 
 {

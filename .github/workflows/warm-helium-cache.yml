@@ -13,9 +13,10 @@ name: Warm up the cache for a Helium release
 # GitHub-hosted runners, and publish attested manifests of what they compiled. The official build
 # (build-parts.yml) loads those manifests along with its own when its tree is of the same Helium.
 #
-# Who may do what: check, proxy and prep have contents: read only; a shard's compile job adds
+# Who may do what: check and prep have contents: read only; a shard's compile job adds
 # attestations: read, and its publish job (GitHub-hosted, no build code, main only) id-token and
-# attestations: write; cleanup actions: write.
+# attestations: write; cleanup actions: write. The shards take the tree that prep reported
+# (tree-sha256), and each builds reapi-trust-proxy itself (zelium's CI package).
 
 on:
   workflow_dispatch:
@@ -129,36 +130,6 @@ jobs:
             echo "| Shards | ${SHARDS} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  proxy:
-    name: Build the cache proxy
-    needs: check
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    outputs:
-      sha256: ${{ steps.proxy.outputs.sha256 }}
-      commit: ${{ steps.proxy.outputs.commit }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            /.github/actions/reapi-proxy-build/
-            /.github/actions/upload-artifact/
-            /.github/scripts/reapi-cache.sh
-            /scripts/retry.sh
-          sparse-checkout-cone-mode: false
-
-      - uses: ./.github/actions/reapi-proxy-build
-        id: proxy
-
-      - name: Require the proxy
-        if: steps.proxy.outputs.sha256 == ''
-        run: |
-          echo "::error::reapi-trust-proxy could not be built or uploaded; the shards need it"
-          exit 1
-
   prep:
     name: Prepare the tree
     needs: check
@@ -169,11 +140,15 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       key: ${{ steps.version.outputs.key }}
+      tree-sha256: ${{ steps.tree.outputs.tree-sha256 }}
     steps:
       - name: Clone repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+
+      - name: Load zelium's CI package
+        uses: ./.github/actions/zelium-ci
 
       - name: Check out zelium (pinned) and Helium ${{ needs.check.outputs.tag }}
         env:
@@ -193,12 +168,18 @@ jobs:
           path: /tmp/zelium-builder.tar
           retention-days: 1
 
+      # Its SHA-256 goes along with the tree (docker-image.sha256): the shards load this image.
       - name: Load Docker image
-        run: docker load -i /tmp/zelium-builder.tar && rm -f /tmp/zelium-builder.tar
+        run: |
+          mkdir -p "${RUNNER_TEMP}/zelium-tree-out"
+          (cd /tmp && sha256sum zelium-builder.tar) > "${RUNNER_TEMP}/zelium-tree-out/docker-image.sha256"
+          docker load -i /tmp/zelium-builder.tar
+          rm -f /tmp/zelium-builder.tar
 
       - name: Free up runner space
         run: bash ./.github/scripts/cleanup.sh
 
+      # As untrusted code, like every build step (zelium's `cache run`, without the remote cache).
       - name: Prepare the tree
         env:
           _ci_step: prepare-warm
@@ -206,7 +187,9 @@ jobs:
           _use_existing_image: true
           _runner_environment: ${{ runner.environment }}
           _use_remoteexec: true
-        run: bash ./scripts/docker-build.sh
+        run: >-
+          python3 "$ZELIUM_CI/zelium_ci" cache run --platform linux --mode off
+          --cwd "$GITHUB_WORKSPACE" -- bash ./scripts/docker-build.sh
 
       # build/ comes out of the build container: read as data, and it has to be the release asked
       # for, so that the shards' slots carry the right version.
@@ -280,19 +263,25 @@ jobs:
           retention-days: 14
 
       - name: Export the tree
-        run: bash ./.github/scripts/export-cache.sh
+        run: bash ./.github/scripts/export-cache.sh "${RUNNER_TEMP}/zelium-tree-out/build-cache-${ARCH}.tar.zst"
+
+      - name: Hash the tree
+        id: tree
+        run: >-
+          python3 "$ZELIUM_CI/zelium_ci" artifact hash "${RUNNER_TEMP}/zelium-tree-out"
+          --output tree-sha256
 
       - name: Upload the tree
         uses: ./.github/actions/upload-artifact
         with:
           name: build-cache-${{ env.ARCH }}
-          path: .github/cache/build-cache-${{ env.ARCH }}.tar.zst
+          path: ${{ runner.temp }}/zelium-tree-out/
           retention-days: 1
           compression-level: 0
 
   shard:
     name: Shard ${{ matrix.shard }}
-    needs: [check, proxy, prep]
+    needs: [check, prep]
     strategy:
       fail-fast: false
       matrix:
@@ -307,8 +296,7 @@ jobs:
       shard: ${{ matrix.shard }}
       shards: ${{ fromJSON(needs.check.outputs.shards) }}
       warm-key: ${{ needs.prep.outputs.key }}
-      proxy-sha256: ${{ needs.proxy.outputs.sha256 }}
-      proxy-commit: ${{ needs.proxy.outputs.commit }}
+      tree-sha256: ${{ needs.prep.outputs.tree-sha256 }}
     secrets:
       ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
       ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}
@@ -412,11 +400,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-          sparse-checkout: |
-            /.github/scripts/delete-artifacts.sh
-          sparse-checkout-cone-mode: false
+          submodules: true
 
       - name: Delete the tree and builder image artifacts
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash ./.github/scripts/delete-artifacts.sh "build-cache-${ARCH}" "docker-image-${ARCH}"
+        run: python3 zelium/ci/zelium_ci artifact delete "build-cache-$ARCH" "docker-image-$ARCH"

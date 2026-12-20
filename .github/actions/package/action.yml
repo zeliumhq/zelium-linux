@@ -2,17 +2,30 @@ name: Package zelium
 description: >-
   Packages the built tree as an AppImage, a .tar.xz and a .deb, signs them when a GPG key is
   given and uploads them as artifacts. It signs no provenance: build-parts.yml's attest job does,
-  from the checksums output, in a job that never sees the build tree
+  from the checksums output, in a job that never sees the build tree. The tree is checked against
+  the digest its producer reported before anything unpacks or signs it
 
 inputs:
-  from-cache:
-    description: "If 'true', take the build tree from the build-cache artifact (chained builds)"
+  tree-sha256:
+    description: >-
+      The tree-sha256 output of the part that completed the build: the SHA-256 of this run's
+      build-cache artifact (zelium's `artifact hash` of the directory)
     required: false
-    default: "true"
+    default: ""
   run-id:
     description: >-
-      With from-cache, take build-cache from this other run of build.yml instead of this run
-      (repackage.yml); needs github-token
+      Take build-cache from this other run of build.yml instead (repackage.yml), with artifact-id,
+      artifact-sha256 and github-token
+    required: false
+    default: ""
+  artifact-id:
+    description: "With run-id: the ID of that run's build-cache artifact"
+    required: false
+    default: ""
+  artifact-sha256:
+    description: >-
+      With run-id: the SHA-256 of that artifact's zip, as GitHub recorded it when the run uploaded
+      it (check-build-run.sh)
     required: false
     default: ""
   github-token:
@@ -58,26 +71,67 @@ runs:
       if: steps.buildx.outcome != 'success'
       uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
+    - name: Load zelium's CI package
+      uses: ./.github/actions/zelium-ci
+
     # The finished tree with its tarball takes more than the runner image leaves free (the build
     # jobs make the same room before they take the tree over).
     - name: Free up runner space
-      if: ${{ inputs.from-cache == 'true' && runner.environment == 'github-hosted' }}
+      if: runner.environment == 'github-hosted'
       shell: bash
       run: bash ./.github/scripts/cleanup.sh
 
-    - name: Download build cache
-      if: ${{ inputs.from-cache == 'true' }}
+    - name: Download the build tree
+      if: inputs.run-id == ''
       uses: ./.github/actions/download-artifact
       with:
         name: build-cache-${{ env.ARCH }}
-        path: .github/cache/
-        run-id: ${{ inputs.run-id }}
-        github-token: ${{ inputs.github-token }}
+        path: ${{ runner.temp }}/zelium-tree-in
 
-    - name: Import build cache
-      if: ${{ inputs.from-cache == 'true' }}
+    - name: Check the build tree
+      if: inputs.run-id == ''
       shell: bash
-      run: bash ./.github/scripts/import-cache.sh
+      env:
+        TREE_SHA256: ${{ inputs.tree-sha256 }}
+      run: |
+        if [ -z "$TREE_SHA256" ]; then
+          echo "::error::no tree-sha256 from the part that completed the build"
+          exit 1
+        fi
+        python3 "$ZELIUM_CI/zelium_ci" artifact verify-set --dir "${RUNNER_TEMP}/zelium-tree-in" \
+          --expected-sha256 "$TREE_SHA256"
+
+    # Another run's artifact (repackage.yml): its zip, checked against the digest GitHub recorded
+    # for it, then unpacked.
+    - name: Download the build tree of run ${{ inputs.run-id }}
+      if: inputs.run-id != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        ARTIFACT_ID: ${{ inputs.artifact-id }}
+        ARTIFACT_SHA256: ${{ inputs.artifact-sha256 }}
+      run: |
+        if ! [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || ! [[ "$ARTIFACT_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+          echo "::error::run-id needs artifact-id and artifact-sha256"
+          exit 1
+        fi
+        zip="${RUNNER_TEMP}/zelium-tree.zip"
+        url="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/artifacts/${ARTIFACT_ID}/zip"
+        python3 "$ZELIUM_CI/zelium_ci" retry --attempts 3 --linear --delay 60 -- \
+          curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" -o "$zip" "$url"
+        python3 "$ZELIUM_CI/zelium_ci" artifact verify --expected-sha256 "$ARTIFACT_SHA256" "$zip"
+        unzip -q "$zip" -d "${RUNNER_TEMP}/zelium-tree-in"
+        rm -f "$zip"
+        echo "The run's tree: $(python3 "$ZELIUM_CI/zelium_ci" artifact hash \
+          "${RUNNER_TEMP}/zelium-tree-in")"
+
+    - name: Import the build tree
+      shell: bash
+      run: |
+        bash ./.github/scripts/import-cache.sh \
+          "${RUNNER_TEMP}/zelium-tree-in/build-cache-${ARCH}.tar.zst"
+        rm -rf "${RUNNER_TEMP}/zelium-tree-in"
 
     - name: Package with Docker
       shell: bash

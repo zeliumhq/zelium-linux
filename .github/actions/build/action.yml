@@ -1,8 +1,10 @@
 name: Build zelium part
 description: >-
-  One link of the chained build: loads the builder image, takes over the build tree of the job
-  before, prepares or compiles for up to 5 hours (with the remote compile cache when it is on),
-  and hands the tree on as an artifact
+  One link of the chained build (build-parts.yml, which zelium's ci/zelium_ci/chain.py writes):
+  takes over the build tree of the job before, checked against the SHA-256 that job reported,
+  prepares or compiles for up to 5 hours under zelium's CI package (`cache run`: the remote
+  compile cache, when it is on, and the build as untrusted code), and hands the tree on as an
+  artifact with its SHA-256
 
 inputs:
   step:
@@ -19,28 +21,38 @@ inputs:
       either; 'false' builds without PGO
     required: false
     default: "true"
+  part:
+    description: "This part's number, from 1"
+    required: false
+    default: "1"
+  tree-sha256:
+    description: >-
+      The tree-sha256 output of the part before: the SHA-256 of its build-cache artifact (zelium's
+      `artifact hash` of the directory), which this part checks before it unpacks anything. Empty
+      only for the first part, whose tree the prepare job of the same run handed on
+    required: false
+    default: ""
+  thinlto-check:
+    description: >-
+      'true' when the build compares its link with one without the ThinLTO cache (the setup job's
+      `thinlto plan`): the part that completes the build then packs the cache it used and keeps
+      the whole tree for that check
+    required: false
+    default: "false"
+  manifest-artifact:
+    description: "The name of the artifact the part hands its cache manifest on in"
+    required: false
+    default: ""
   cache:
     description: >-
-      The remote compile cache (reapi-cache-start): 'off', 'read' or 'write'. Anything but 'off'
-      also makes the prepare step generate the tree with use_remoteexec=true, which siso needs to
-      look compiles up in a cache; a compile step without the cache running then builds locally.
-      'write' on a runner that isn't GitHub-hosted reads only
+      The remote compile cache: 'off', 'read' or 'write'. Anything but 'off' also makes the
+      prepare step generate the tree with use_remoteexec=true, which siso needs to look compiles
+      up in a cache; a compile that runs without the cache then builds locally. Only main's
+      builds on a GitHub-hosted runner write (`cache run` reads only otherwise)
     required: false
     default: "off"
   cache-slot:
     description: "The cache's manifest slot, linux-<arch>-<profile>"
-    required: false
-    default: ""
-  part:
-    description: "This part's number, 01 to 10, for the name of its cache manifest artifact"
-    required: false
-    default: "01"
-  proxy-sha256:
-    description: "The proxy job's sha256 output; empty runs the compile without the cache"
-    required: false
-    default: ""
-  proxy-commit:
-    description: "The proxy job's commit output"
     required: false
     default: ""
   cache-endpoint:
@@ -61,25 +73,28 @@ inputs:
     default: ""
 
 outputs:
-  thinlto:
-    description: "'true' when this part uploaded the linker's ThinLTO cache for thinlto_publish"
-    value: ${{ steps.thinlto-upload.outcome == 'success' && 'true' || 'false' }}
-  thinlto-sha256:
-    description: "The SHA-256 of that archive"
-    value: ${{ steps.thinlto-upload.outcome == 'success' && steps.thinlto.outputs.sha256 || '' }}
-  thinlto-base:
-    description: >-
-      The SHA-256 of the ThinLTO cache archive this build restored and linked with, else 'cold'
-    value: ${{ steps.build.outputs.status == 'completed' && steps.link-base.outputs.base || '' }}
   status:
     description: "'running' if the build isn't complete, 'completed' if it is"
     value: ${{ steps.build.outputs.status }}
-  manifest:
-    description: "'true' when this part uploaded a cache manifest for its cache_part job"
-    value: ${{ steps.cache-stop.outputs.manifest || 'false' }}
+  tree-sha256:
+    description: "The SHA-256 of the build-cache artifact this part uploaded (`artifact hash`)"
+    value: ${{ steps.tree-upload.outcome == 'success' && steps.tree.outputs.tree-sha256 || '' }}
   manifest-sha256:
-    description: "The SHA-256 of that manifest"
-    value: ${{ steps.cache-stop.outputs.manifest-sha256 }}
+    description: "The SHA-256 of the cache manifest this part uploaded for its cache_part job"
+    value: ${{ steps.manifest-upload.outcome == 'success' && steps.build.outputs.manifest-sha256 || '' }}
+  thinlto-sha256:
+    description: "The SHA-256 of the ThinLTO cache archive this part uploaded for the thinlto job"
+    value: ${{ steps.thinlto-upload.outcome == 'success' && steps.thinlto.outputs.sha256 || '' }}
+  thinlto-base:
+    description: >-
+      Of the part that completed the build: the SHA-256 of the ThinLTO cache archive the build
+      restored and linked with, else 'cold'; empty without the ThinLTO cache
+    value: ${{ steps.build.outputs.status == 'completed' && steps.link-base.outputs.base || '' }}
+  thinlto-verdict:
+    description: >-
+      Always empty: no part compares its own link; build-parts.yml's thinlto_check job does,
+      on a fresh runner
+    value: ""
 
 runs:
   using: composite
@@ -88,46 +103,95 @@ runs:
       shell: bash
       run: echo "ZELIUM_JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
 
-    - name: Download Docker image
-      if: ${{ inputs.step != 'prepare' }}
-      uses: ./.github/actions/download-artifact
-      with:
-        name: docker-image-${{ env.ARCH }}
-        path: /tmp
-
-    - name: Load Docker image
-      shell: bash
-      run: docker load -i /tmp/zelium-builder.tar && rm -f /tmp/zelium-builder.tar
+    - name: Load zelium's CI package
+      id: ci
+      uses: ./.github/actions/zelium-ci
 
     - name: Free up runner space
       if: runner.environment == 'github-hosted'
       shell: bash
       run: bash ./.github/scripts/cleanup.sh
 
-    - name: Download build cache
-      if: ${{ inputs.step != 'prepare' }}
+    - name: Download the build tree
+      if: inputs.step != 'prepare'
       uses: ./.github/actions/download-artifact
       with:
         name: build-cache-${{ env.ARCH }}
-        path: .github/cache/
+        path: ${{ runner.temp }}/zelium-tree-in
 
-    - name: Import build cache
-      if: ${{ inputs.step != 'prepare' }}
+    # Before anything reads it: the artifact the part before reported. Only the first part takes
+    # a tree that no part reported, the one the prepare job of this run uploaded.
+    - name: Check the build tree
+      if: inputs.step != 'prepare'
       shell: bash
-      run: bash ./.github/scripts/import-cache.sh
+      env:
+        TREE_SHA256: ${{ inputs.tree-sha256 }}
+        PART: ${{ inputs.part }}
+      run: |
+        tree="${RUNNER_TEMP}/zelium-tree-in"
+        if [ -n "$TREE_SHA256" ]; then
+          python3 "$ZELIUM_CI/zelium_ci" artifact verify-set --dir "$tree" \
+            --expected-sha256 "$TREE_SHA256"
+        elif [ "$PART" != 1 ]; then
+          echo "::error::part ${PART} got no tree-sha256 from the part before"
+          exit 1
+        else
+          echo "The prepare job's tree: $(python3 "$ZELIUM_CI/zelium_ci" artifact hash "$tree")"
+        fi
+
+    - name: Download the builder image
+      if: inputs.step != 'prepare'
+      uses: ./.github/actions/download-artifact
+      with:
+        name: docker-image-${{ env.ARCH }}
+        path: ${{ runner.temp }}/zelium-image
+
+    # The image the prepare job built: its SHA-256 goes along with the tree (docker-image.sha256),
+    # so that every later job loads the image the tree was prepared in.
+    - name: Load the builder image
+      shell: bash
+      env:
+        STEP: ${{ inputs.step }}
+      run: |
+        mkdir -p "${RUNNER_TEMP}/zelium-tree-out"
+        sidecar="${RUNNER_TEMP}/zelium-tree-out/docker-image.sha256"
+        if [ "$STEP" = prepare ]; then
+          image=/tmp/zelium-builder.tar
+          (cd "$(dirname "$image")" && sha256sum "$(basename "$image")") > "$sidecar"
+        else
+          image="${RUNNER_TEMP}/zelium-image/zelium-builder.tar"
+          want="$(sed -n 's/^\([0-9a-f]\{64\}\)  zelium-builder\.tar$/\1/p' \
+            "${RUNNER_TEMP}/zelium-tree-in/docker-image.sha256" 2>/dev/null || true)"
+          if [ -z "$want" ]; then
+            echo "::error::the build tree names no builder image (docker-image.sha256)"
+            exit 1
+          fi
+          python3 "$ZELIUM_CI/zelium_ci" artifact verify --expected-sha256 "$want" "$image"
+          cp "${RUNNER_TEMP}/zelium-tree-in/docker-image.sha256" "$sidecar"
+        fi
+        docker load -i "$image"
+        rm -f "$image"
+
+    - name: Import the build tree
+      if: inputs.step != 'prepare'
+      shell: bash
+      run: |
+        bash ./.github/scripts/import-cache.sh \
+          "${RUNNER_TEMP}/zelium-tree-in/build-cache-${ARCH}.tar.zst"
+        rm -rf "${RUNNER_TEMP}/zelium-tree-in"
 
     - name: Add swap
-      if: ${{ inputs.step != 'prepare' && runner.environment == 'github-hosted' }}
+      if: inputs.step != 'prepare' && runner.environment == 'github-hosted'
       shell: bash
       run: bash ./.github/scripts/setup-swap.sh
 
     # The Helium version and helium-linux commit of the tree, which the prepare step wrote (data
-    # from the build container, checked as such): reapi-cache-start also loads what a cache warm-up
-    # of exactly that Helium attested (docs/warm-up.md). Without them the build loads only its
-    # slot's own manifest.
+    # from the build container, checked as such): `cache run` also loads what a cache warm-up of
+    # exactly that Helium attested (docs/warm-up.md), and the ThinLTO cache's salt includes it.
+    # Without them the build loads only its slot's own manifest.
     - name: Find the Helium version for the cache warm-up's manifests
       id: helium
-      if: ${{ inputs.step != 'prepare' && inputs.cache != 'off' && inputs.proxy-sha256 != '' }}
+      if: inputs.step != 'prepare' && inputs.cache != 'off'
       continue-on-error: true
       shell: bash
       run: |
@@ -140,184 +204,181 @@ runs:
           echo "::warning::no Helium version and commit in build/release.env; not looking for warm-up manifests"
         fi
 
-    # The linker's ThinLTO cache (README.md, "ThinLTO cache"): looked for once per build, by the
-    # first part that compiles; the tree carries what it restored to the parts after it. x86_64
-    # only, the one architecture that thinlto_check checks.
-    - name: Look for the ThinLTO cache
-      id: thinlto-want
-      if: >-
-        ${{ inputs.step != 'prepare' && inputs.cache != 'off' && inputs.proxy-sha256 != ''
-        && env.ARCH == 'x86_64' }}
+    # After cleanup.sh, which deletes the runner's tool cache: `cache run` builds reapi-trust-proxy
+    # from the CI package's commit.
+    - name: Set up Go for reapi-trust-proxy
+      if: inputs.step != 'prepare' && inputs.cache != 'off'
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: ${{ steps.ci.outputs.root }}/tools/reapi-trust-proxy/go.mod
+        cache: false
+
+    # The linker's ThinLTO cache (README.md, "ThinLTO cache"), x86_64 only, the one architecture
+    # whose link the thinlto_check job compares: the first part that compiles has `cache run`
+    # fetch the slot's archive and verify its attestation, and the build unpacks it when its salt
+    # is the tree's link configuration (zelium_ci.thinlto.before_build, in build.sh); the tree
+    # carries what it restored (out/Default/zelium-thinlto-base) to the parts after it.
+    - name: Plan the ThinLTO cache
+      id: thinlto-plan
+      if: inputs.step != 'prepare' && inputs.cache != 'off' && env.ARCH == 'x86_64'
       shell: bash
+      env:
+        SLOT: ${{ inputs.cache-slot }}
+        CACHE: ${{ inputs.cache }}
+        HOSTED: ${{ runner.environment == 'github-hosted' }}
       run: |
-        if [ "$COLD_LINK" != false ] || [ -e build/.thinlto-restored ] || [ -L build/.thinlto-restored ]; then
-          echo "out=" >> "$GITHUB_OUTPUT"
-        else
+        echo "slot=${SLOT}.thinlto" >> "$GITHUB_OUTPUT"
+        out=build/src/out/Default
+        if [ "$COLD_LINK" = false ] && [ ! -e "$out/zelium-thinlto-base" ] \
+            && [ ! -L "$out/zelium-thinlto-base" ]; then
           echo "out=${RUNNER_TEMP}/zelium-thinlto/restore.tar.zst" >> "$GITHUB_OUTPUT"
         fi
-
-    # Only around the compile: the prepare step only needs use_remoteexec in its GN args. Only a
-    # GitHub-hosted runner writes: build-parts.yml's cache_part jobs attest nothing else.
-    - name: Start the remote cache
-      id: cache
-      if: ${{ inputs.step != 'prepare' && inputs.cache != 'off' && inputs.proxy-sha256 != '' }}
-      uses: ./.github/actions/reapi-cache-start
-      with:
-        mode: ${{ (inputs.cache == 'write' && runner.environment != 'github-hosted') && 'read' || inputs.cache }}
-        slot: ${{ inputs.cache-slot }}
-        proxy-sha256: ${{ inputs.proxy-sha256 }}
-        proxy-commit: ${{ inputs.proxy-commit }}
-        warm-key: ${{ steps.helium.outputs.key }}
-        thinlto-out: ${{ steps.thinlto-want.outputs.out }}
-        endpoint: ${{ inputs.cache-endpoint }}
-        ca-cert: ${{ inputs.cache-ca-cert }}
-        client-cert: ${{ inputs.cache-client-cert }}
-        client-key: ${{ inputs.cache-client-key }}
-
-    # Unpacked only when its salt is this tree's link configuration (thinlto_cache.py). Never
-    # fails the build: without it, the link generates every module itself.
-    - name: Restore the ThinLTO cache
-      if: ${{ steps.thinlto-want.outputs.out != '' && steps.cache.outputs.mode != 'off' }}
-      continue-on-error: true
-      shell: bash
-      env:
-        ARCHIVE: ${{ steps.thinlto-want.outputs.out }}
-        STATUS: ${{ steps.cache.outputs.thinlto }}
-        SLOT: ${{ inputs.cache-slot }}
-        HELIUM_KEY: ${{ steps.helium.outputs.key }}
-      run: |
-        # build/.thinlto-restored: whether this build links with a restored cache, and which
-        # (by SHA-256: thinlto_publish replaces only that one), for the parts after this one.
-        base=cold
-        if [ "$STATUS" = verified ] && [ -f "$ARCHIVE" ]; then
-          sha="$(sha256sum "$ARCHIVE" | cut -d ' ' -f 1)"
-          if python3 .github/scripts/thinlto_cache.py restore "$ARCHIVE" "${SLOT}.thinlto" \
-              build/src/out/Default | tee "${RUNNER_TEMP}/zelium-thinlto-restore.log"; then
-            if grep -qx 'status=restored' "${RUNNER_TEMP}/zelium-thinlto-restore.log"; then
-              base="restored ${sha}"
-            fi
-          fi
-        else
-          echo "No ThinLTO cache to restore (${STATUS:-not looked for})"
+        # Every part of a build that may publish its cache marks the entries before it links,
+        # so that the part that completes the build packs only those its links used.
+        if [ "$CACHE" = write ] && [ "$HOSTED" = true ]; then
+          echo "mark=true" >> "$GITHUB_OUTPUT"
         fi
-        rm -f "$ARCHIVE" build/.thinlto-restored
-        echo "$base" > build/.thinlto-restored
 
-    # Record the input independently of optional archive creation. A verified hit
-    # without a comparison can be used, but cannot replace the shared archive.
-    - name: Record the ThinLTO input
-      id: link-base
-      if: inputs.step != 'prepare' && env.ARCH == 'x86_64' && env.COLD_LINK != '' && inputs.cache != 'off'
-      shell: bash
-      env:
-        CACHE_MODE: ${{ steps.cache.outputs.mode || 'off' }}
-      run: |
-        base=cold
-        if [ "$COLD_LINK" = false ] && { [ "$CACHE_MODE" != off ] || [ -e build/.thinlto-restored ]; }; then
-          test -f build/.thinlto-restored && test ! -L build/.thinlto-restored || exit 1
-          base="$(head -c 100 build/.thinlto-restored | sed -n 's/^restored \([0-9a-f]\{64\}\)$/\1/p')"
-          if [ -z "$base" ]; then
-            grep -qx cold build/.thinlto-restored || exit 1
-            base=cold
-          fi
-        fi
-        echo "base=${base}" >> "$GITHUB_OUTPUT"
-
-    # Sets the entries' times back, so that the pack step after the compile can tell which ones
-    # this part's links read or wrote: only those go to the next build.
-    - name: Mark the ThinLTO cache
-      id: thinlto-mark
-      if: ${{ steps.thinlto-want.outcome == 'success' && steps.cache.outputs.mode == 'write' }}
-      continue-on-error: true
-      shell: bash
-      run: |
-        mkdir -p "${RUNNER_TEMP}/zelium-thinlto"
-        python3 .github/scripts/thinlto_cache.py mark build/src/out/Default "${RUNNER_TEMP}/zelium-thinlto/mark.json"
-
-    # A GitHub-hosted job is cancelled 6 hours in, which ends the chain. The compile stops 5 h 15 min
-    # into the job at the latest (and after 5 hours of compiling): normally the steps before take
-    # a few minutes, but artifact downloads that needed their retries mustn't eat into the
-    # 45 minutes that stopping siso, uploading the cache's manifest, packing the tree and
-    # uploading it (retries too) may take.
+    # One supervised step (zelium's `cache run`): it checks the cache's settings, builds
+    # reapi-trust-proxy, pulls and verifies the slot's manifest (and the warm-up's, and the
+    # ThinLTO archive), serves the cache on the Docker bridge's gateway, and runs the build with
+    # none of the runner's files or tokens (no GITHUB_OUTPUT, GITHUB_ENV, GITHUB_PATH or cache
+    # credentials, workflow commands stopped). The build reports status=... through
+    # ZELIUM_CHILD_OUTPUT. A GitHub-hosted job is cancelled 6 hours in, which ends the chain: the
+    # compile stops 5 h 15 min into the job at the latest (and after 5 hours of compiling), which
+    # leaves 45 minutes to stop the proxy, upload the manifest, pack the tree and upload it.
     - name: Build
       id: build
       shell: bash
       env:
+        STEP: ${{ inputs.step }}
+        CACHE: ${{ inputs.step == 'prepare' && 'off' || inputs.cache }}
+        SLOT: ${{ inputs.cache-slot }}
+        WARM_KEY: ${{ steps.helium.outputs.key }}
+        THINLTO_OUT: ${{ steps.thinlto-plan.outputs.out }}
         _ci_step: ${{ inputs.step }}
         _with_pgo: ${{ inputs.pgo }}
         _use_existing_image: true
         _gha_final: ${{ inputs.final }}
         _runner_environment: ${{ runner.environment }}
         _use_remoteexec: ${{ inputs.cache != 'off' }}
-        _reapi: ${{ steps.cache.outputs.mode }}
-        _reapi_address: ${{ steps.cache.outputs.address }}
+        HELIUM_KEY: ${{ steps.helium.outputs.key }}
+        ZELIUM_THINLTO_SLOT: ${{ steps.thinlto-plan.outputs.slot }}
+        ZELIUM_THINLTO_ARCHIVE: ${{ steps.thinlto-plan.outputs.out }}
+        ZELIUM_THINLTO_MARK: ${{ steps.thinlto-plan.outputs.mark }}
+        ZELIUM_CACHE_ENDPOINT: ${{ inputs.cache-endpoint }}
+        ZELIUM_CACHE_CA_CERT: ${{ inputs.cache-ca-cert }}
+        ZELIUM_CACHE_CLIENT_CERT: ${{ inputs.cache-client-cert }}
+        ZELIUM_CACHE_CLIENT_KEY: ${{ inputs.cache-client-key }}
       run: |
-        deadline=$((${ZELIUM_JOB_STARTED_AT:-$(date +%s)} + 315 * 60))
-        _task_timeout=$((deadline - $(date +%s)))
-        if [ "$_task_timeout" -gt 18000 ]; then
-          _task_timeout=18000
-        elif [ "$_task_timeout" -lt 60 ]; then
-          _task_timeout=60
+        if [ "$STEP" != prepare ]; then
+          _task_deadline=$((${ZELIUM_JOB_STARTED_AT:-$(date +%s)} + 315 * 60))
+          export _task_deadline
         fi
-        echo "compiling for at most ${_task_timeout} s"
-        export _task_timeout
+        args=(--platform linux --mode "$CACHE" --slot "$SLOT" --zelium-root "$ZELIUM_CI_ROOT"
+              --manifest-out "${RUNNER_TEMP}/zelium-cache-manifest/ac.new.zst"
+              --address-env _reapi_address --mode-env _reapi --forward-output status
+              --cwd "$GITHUB_WORKSPACE")
+        if [ -n "$WARM_KEY" ]; then
+          args+=(--warm-key "$WARM_KEY")
+        fi
+        if [ -n "$THINLTO_OUT" ]; then
+          args+=(--thinlto-out "$THINLTO_OUT")
+        fi
         # The runner's memory once a minute, in this step's log (memwatch.sh).
         bash ./.github/scripts/memwatch.sh 60 &
         memwatch=$!
         trap 'kill "$memwatch" 2>/dev/null || true' EXIT
-        bash ./scripts/docker-build.sh
+        python3 "$ZELIUM_CI/zelium_ci" cache run "${args[@]}" -- bash ./scripts/docker-build.sh
 
-    # Also after a failed compile, for its summary; a part that stopped at its deadline succeeded
-    # and hands its manifest on like a finished build.
-    - name: Stop the remote cache
-      id: cache-stop
-      if: ${{ always() && (steps.cache.outputs.mode == 'read' || steps.cache.outputs.mode == 'write') }}
-      uses: ./.github/actions/reapi-cache-stop
+    - name: Upload the cache manifest
+      id: manifest-upload
+      if: ${{ !cancelled() && steps.build.outputs.manifest-sha256 != '' && inputs.manifest-artifact != '' }}
+      continue-on-error: true
+      uses: ./.github/actions/upload-artifact
       with:
-        build-ok: ${{ steps.build.outcome == 'success' }}
-        part: ${{ inputs.part }}
+        name: ${{ inputs.manifest-artifact }}
+        path: ${{ runner.temp }}/zelium-cache-manifest/ac.new.zst
+        retention-days: 1
+        compression-level: 0
 
-    # The part that linked hands the entries its links read or wrote to build-parts.yml's
-    # thinlto_publish job, which runs no build code, to check, attest and publish.
+    # A part that did not finish the build records which entries its links used, since the next
+    # part marks them all again.
+    - name: Note the ThinLTO cache
+      if: steps.build.outputs.status == 'running' && steps.thinlto-plan.outputs.mark == 'true'
+      continue-on-error: true
+      shell: bash
+      run: python3 "$ZELIUM_CI/zelium_ci" thinlto note build/src/out/Default
+
+    - name: Find what the link started from
+      id: link-base
+      if: steps.build.outputs.status == 'completed' && steps.thinlto-plan.outputs.slot != ''
+      shell: bash
+      run: |
+        base="$(PYTHONPATH="$ZELIUM_CI" python3 -c '
+        import sys
+        from zelium_ci.thinlto import cache
+        print(cache.base_digest(cache.read_base(sys.argv[1])))
+        ' build/src/out/Default)"
+        echo "The link started from: ${base}"
+        echo "base=${base}" >> "$GITHUB_OUTPUT"
+
+    # The part that linked hands the entries its links read or wrote to build-parts.yml's thinlto
+    # job, which runs no build code, to check, attest and publish: after a cold link, or when the
+    # thinlto_check job compares a link that restored the cache.
     - name: Pack the ThinLTO cache
       id: thinlto
       if: >-
-        ${{ steps.build.outputs.status == 'completed' && steps.cache.outputs.mode == 'write'
-        && steps.cache-stop.outcome == 'success' && steps.thinlto-mark.outcome == 'success'
-        && (steps.link-base.outputs.base == 'cold' || env.THINLTO_CHECK != 'never') }}
+        ${{ steps.build.outputs.status == 'completed' && steps.build.outputs.cache-mode == 'write'
+        && steps.thinlto-plan.outputs.mark == 'true' && steps.link-base.outputs.base != ''
+        && (steps.link-base.outputs.base == 'cold' || inputs.thinlto-check == 'true') }}
       continue-on-error: true
       shell: bash
       env:
-        SLOT: ${{ inputs.cache-slot }}
+        SLOT: ${{ steps.thinlto-plan.outputs.slot }}
         HELIUM_KEY: ${{ steps.helium.outputs.key }}
       run: |
-        python3 .github/scripts/thinlto_cache.py pack build/src/out/Default \
-          "${RUNNER_TEMP}/zelium-thinlto/mark.json" ".github/cache/thinlto-${ARCH}.tar.zst" "${SLOT}.thinlto"
+        mkdir -p "${RUNNER_TEMP}/zelium-thinlto-pack"
+        python3 "$ZELIUM_CI/zelium_ci" thinlto pack --platform linux build/src/out/Default \
+          "${RUNNER_TEMP}/zelium-thinlto-pack/thinlto-${ARCH}.tar.zst" "$SLOT"
 
     - name: Upload the ThinLTO cache
       id: thinlto-upload
-      if: ${{ steps.thinlto.outcome == 'success' && steps.thinlto.outputs.sha256 != '' }}
+      if: steps.thinlto.outcome == 'success' && steps.thinlto.outputs.sha256 != ''
       continue-on-error: true
       uses: ./.github/actions/upload-artifact
       with:
         name: zelium-thinlto-${{ env.ARCH }}
-        path: .github/cache/thinlto-${{ env.ARCH }}.tar.zst
+        path: ${{ runner.temp }}/zelium-thinlto-pack/thinlto-${{ env.ARCH }}.tar.zst
         retention-days: 1
         compression-level: 0
 
-    - name: Export build cache
+    # The whole tree, unless only the package job reads it: a completed release build whose link
+    # no thinlto_check job compares.
+    - name: Export the build tree
       shell: bash
       env:
         BUILD_STATUS: ${{ steps.build.outputs.status }}
-        LINK_BASE: ${{ steps.link-base.outputs.base }}
+        RELINK: >-
+          ${{ inputs.thinlto-check == 'true' && steps.link-base.outputs.base != ''
+          && steps.link-base.outputs.base != 'cold' }}
       run: |
-        rm -f ".github/cache/thinlto-${ARCH}.tar.zst"
-        bash ./.github/scripts/export-cache.sh
+        rm -rf "${RUNNER_TEMP}/zelium-thinlto-pack"
+        bash ./.github/scripts/export-cache.sh \
+          "${RUNNER_TEMP}/zelium-tree-out/build-cache-${ARCH}.tar.zst"
 
-    - name: Upload build cache
+    - name: Hash the build tree
+      id: tree
+      shell: bash
+      run: |
+        python3 "$ZELIUM_CI/zelium_ci" artifact hash "${RUNNER_TEMP}/zelium-tree-out" \
+          --output tree-sha256
+
+    - name: Upload the build tree
+      id: tree-upload
       uses: ./.github/actions/upload-artifact
       with:
         name: build-cache-${{ env.ARCH }}
-        path: .github/cache/build-cache-${{ env.ARCH }}.tar.zst
+        path: ${{ runner.temp }}/zelium-tree-out/
         retention-days: 1
         compression-level: 0

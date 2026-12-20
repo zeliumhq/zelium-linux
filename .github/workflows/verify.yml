@@ -14,6 +14,7 @@ on:
       - scripts/**
       - docker/build.Dockerfile
       - .github/actions/sources/**
+      - .github/actions/zelium-ci/**
       - .github/actions/builder-image/**
       - .github/scripts/build.sh
       - .github/scripts/fetch-sources.sh

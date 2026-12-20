@@ -34,11 +34,12 @@ if [ -n "${CI:-}" ]; then
     _entrypoint="/repo/.github/scripts/build.sh"
 fi
 
-# The remote compile cache's proxy (.github/actions/reapi-cache-start) listens on the gateway of
-# Docker's default bridge, a private address, for this container on that bridge; its control
-# endpoint, client key and token stay on the runner's loopback and RUNNER_TEMP, out of reach. A
-# container that can't connect to it (a firewall on a self-hosted runner, say) compiles without
-# the cache rather than failing.
+# The remote compile cache's proxy, which zelium's CI package runs around this script (`cache run`
+# of zelium's ci/zelium_ci: _reapi is its mode, _reapi_address where it listens), is on the gateway
+# of Docker's default bridge, a private address, for this container on that bridge; its control
+# endpoint and client key stay on the runner's loopback and RUNNER_TEMP, out of reach. A container
+# that can't connect to it (a firewall on a self-hosted runner, say) compiles without the cache
+# rather than failing.
 _network=()
 if [ -n "${_reapi_address:-}" ]; then
     if ! [[ "${_reapi_address}" =~ ^(10\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}:[0-9]+$ ]]; then
@@ -54,18 +55,55 @@ if [ -n "${_reapi_address:-}" ]; then
     fi
 fi
 
+# A compile that has to stop at a deadline (_task_deadline, seconds since the epoch: a part of the
+# chained build, a warm-up shard) gets the time left until then, at most 5 hours and at least a
+# minute.
+if [ -n "${_task_deadline:-}" ]; then
+    if ! [[ "${_task_deadline}" =~ ^[0-9]{1,12}$ ]]; then
+        echo "_task_deadline must be seconds since the epoch, not '${_task_deadline}'" >&2
+        exit 1
+    fi
+    _task_timeout=$((_task_deadline - $(date +%s)))
+    if [ "$_task_timeout" -gt 18000 ]; then
+        _task_timeout=18000
+    elif [ "$_task_timeout" -lt 60 ]; then
+        _task_timeout=60
+    fi
+    export _task_timeout
+    echo "compiling for at most ${_task_timeout} s"
+fi
+
 # forward relevant envs when set
 _extra_env=()
 for name in _ci_step _gha_final _task_timeout _with_pgo _runner_environment _use_remoteexec _reapi \
-            _reapi_address _warm_shard _warm_shards GITHUB_OUTPUT ARCH; do
+            _reapi_address _warm_shard _warm_shards _relink_targets ARCH HELIUM_KEY \
+            ZELIUM_THINLTO_SLOT ZELIUM_THINLTO_MARK; do
     if [ -n "${!name:-}" ]; then
         _extra_env+=(-e "$name")
     fi
 done
 
-_gha_mount=()
-if [ -n "${GITHUB_OUTPUT:-}" ]; then
-    _gha_mount=(-v "$GITHUB_OUTPUT:$GITHUB_OUTPUT")
+# zelium's CI package (scripts/zelium-ci.sh), read-only: the one the job fetched for the pinned
+# zelium when ZELIUM_CI names it, else the submodule's.
+_ci_mount=()
+if [ -n "${ZELIUM_CI:-}" ]; then
+    _ci_mount=(-v "$(cd "${ZELIUM_CI}" && pwd -P):/zelium-ci:ro")
+    _extra_env+=(-e ZELIUM_CI=/zelium-ci)
+fi
+
+# What the build reports to the step that runs it (status=...): the file that `cache run` reads
+# once the build has exited (ZELIUM_CHILD_OUTPUT), never the runner's own GITHUB_OUTPUT.
+_output_mount=()
+if [ -n "${ZELIUM_CHILD_OUTPUT:-}" ] && [ -f "${ZELIUM_CHILD_OUTPUT}" ]; then
+    _output_mount=(-v "${ZELIUM_CHILD_OUTPUT}:/zelium-output/output")
+    _extra_env+=(-e ZELIUM_CHILD_OUTPUT=/zelium-output/output)
+fi
+
+# The ThinLTO cache archive that `cache run` verified, for the build to unpack into its tree once.
+_thinlto_mount=()
+if [ -n "${ZELIUM_THINLTO_ARCHIVE:-}" ] && [ -f "${ZELIUM_THINLTO_ARCHIVE}" ]; then
+    _thinlto_mount=(-v "$(dirname "${ZELIUM_THINLTO_ARCHIVE}"):/zelium-thinlto")
+    _extra_env+=(-e "ZELIUM_THINLTO_ARCHIVE=/zelium-thinlto/$(basename "${ZELIUM_THINLTO_ARCHIVE}")")
 fi
 
 # The checkout is mounted read-only: the container runs the code of the tree it builds (in CI a
@@ -109,7 +147,9 @@ cd "${_base_dir}" && docker run --rm -i \
     "${_limits[@]}" \
     "${_network[@]}" \
     "${_mounts[@]}" \
-    "${_gha_mount[@]}" \
+    "${_ci_mount[@]}" \
+    "${_output_mount[@]}" \
+    "${_thinlto_mount[@]}" \
     "${_extra_env[@]}" "${_image}" bash "${_entrypoint}" "$@"
 
 _build_end=$(date)
