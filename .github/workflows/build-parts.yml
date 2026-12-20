@@ -972,7 +972,9 @@ jobs:
     name: Plan the ThinLTO cache check
     needs: [build_part_01, build_part_02, build_part_03, build_part_04, build_part_05, build_part_06, build_part_07, build_part_08, build_part_09, build_part_10]
     if: >-
-      ${{ !cancelled() && inputs.use-cache && inputs.zelium-ref == '' && inputs.arch == 'x86_64'
+      ${{ !cancelled() && !contains(needs.*.result, 'failure')
+      && contains(needs.*.outputs.status, 'completed')
+      && inputs.use-cache && inputs.zelium-ref == '' && inputs.arch == 'x86_64'
       && github.ref == 'refs/heads/main' && !inputs.repro
       && contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on) }}
     runs-on: ubuntu-latest
@@ -999,19 +1001,19 @@ jobs:
           THINLTO_BASE: ${{ join(needs.*.outputs.thinlto-base, '') }}
         run: bash ./.github/scripts/thinlto-plan.sh
 
-  # Check each architecture here so a matrix cannot lose a verdict. The check deletes
-  # the tree, so packaging must finish reading it first.
+  # Packaging and the independent link read the same immutable tree.
+  # Only the cleanup job below deletes it, after both readers finish.
   thinlto_check:
     name: ThinLTO cache
-    needs: [proxy, package, thinlto_plan]
+    needs: [proxy, thinlto_plan]
     if: >-
-      ${{ !cancelled() && needs.package.result == 'success'
+      ${{ !cancelled() && needs.proxy.result == 'success'
       && needs.thinlto_plan.outputs.check == 'true' }}
     uses: ./.github/workflows/thinlto-check.yml
     secrets: inherit
     permissions:
       contents: read
-      actions: write
+      actions: read
     with:
       arch: ${{ inputs.arch }}
       runs-on: ${{ inputs.runs-on }}
@@ -1088,14 +1090,13 @@ jobs:
         with:
           subject-checksums: ${{ runner.temp }}/checksums.txt
 
-  # Only once packaging worked: until then "Re-run failed jobs" can package the tree again. A build
-  # that thinlto_check links again leaves the tree to that job, which deletes it.
+  # Preserve the tree for a retry if either reader failed.
   cleanup:
     name: Delete the build tree
-    needs: [package, thinlto_plan]
+    needs: [package, thinlto_plan, thinlto_check]
     if: >-
       ${{ !cancelled() && needs.package.result == 'success'
-      && needs.thinlto_plan.outputs.check != 'true' }}
+      && (needs.thinlto_plan.outputs.check != 'true' || needs.thinlto_check.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

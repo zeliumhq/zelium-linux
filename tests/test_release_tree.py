@@ -55,6 +55,20 @@ class ReleaseTreeTest(unittest.TestCase):
             shutil.rmtree(self.build)
         self.run_script('import')
 
+    def test_parallel_readers_finish_before_cleanup_and_attestation(self):
+        workflows = ROOT / '.github/workflows'
+        parts = (workflows / 'build-parts.yml').read_text()
+        check = parts.split('  thinlto_check:', 1)[1].split('  package:', 1)[0]
+        self.assertIn('needs: [proxy, thinlto_plan]', check)
+        self.assertNotIn('needs.package', check)
+        self.assertNotIn('actions: write', check)
+        self.assertNotIn('delete-artifacts', (workflows / 'thinlto-check.yml').read_text())
+        for name in ('cleanup', 'attest'):
+            job = parts.split(f'  {name}:', 1)[1].split('    runs-on:', 1)[0]
+            self.assertIn('needs: [package, thinlto_plan, thinlto_check]', job)
+            self.assertIn("needs.package.result == 'success'", job)
+            self.assertIn("needs.thinlto_check.result == 'success'", job)
+
     def test_release(self):
         expected = self.inputs()
         (self.out / 'locales/debug.log').touch()
@@ -133,6 +147,20 @@ class ReleaseTreeTest(unittest.TestCase):
 
 
 class ReleaseLinkTest(unittest.TestCase):
+    def test_generator_cache_only_with_proxy(self):
+        script = (ROOT / 'scripts/shared.sh').read_text()
+        flags = script.split('siso_cache_flags() {', 1)[1].split('\n}', 1)[0]
+        proxy = flags.split('read|write)', 1)[1].split(';;', 1)[0]
+        self.assertIn('-config=zelium-generators', proxy)
+        self.assertIn('-re_exec_enable=false', proxy)
+        with tempfile.TemporaryDirectory() as out:
+            (Path(out) / 'args.gn').write_text('use_remoteexec=true\n')
+            offline = subprocess.check_output(
+                ['bash', '-ec', 'source scripts/shared.sh; siso_cache_flags'],
+                cwd=ROOT, text=True, env=dict(os.environ, _out_dir=out, _reapi=''))
+            self.assertIn('--offline', offline)
+            self.assertNotIn('-config=', offline)
+
     def test_comparison_requires_a_restored_archive(self):
         plan = ROOT / '.github/scripts/thinlto-plan.sh'
         for base, policy, args, expected in (

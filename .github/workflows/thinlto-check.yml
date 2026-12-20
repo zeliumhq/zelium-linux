@@ -1,7 +1,7 @@
 name: Check the ThinLTO cache
 
 # Whether the linker's ThinLTO cache changed a build's output (README.md, "ThinLTO cache"): build-parts.yml
-# calls this after packaging and before it can attest or publish a restored link cache.
+# calls this alongside packaging and before it can attest or publish a restored link cache.
 # It takes the build-cache artifact, links helium once more with an empty ThinLTO cache, and
 # compares the binary and every cache entry the cold link wrote with the one of the same key that
 # the build's link read or wrote. Chromium warns that the cache can make builds non-deterministic
@@ -159,26 +159,3 @@ jobs:
       - name: Delete the proxy and the client key
         if: always()
         run: bash ./.github/scripts/reapi-cache.sh cleanup
-
-  # The tree build-parts.yml's cleanup left for the check.
-  cleanup:
-    name: Delete the build tree
-    needs: check
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      actions: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            /.github/scripts/delete-artifacts.sh
-          sparse-checkout-cone-mode: false
-
-      - name: Delete the build tree and builder image artifacts
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash ./.github/scripts/delete-artifacts.sh "build-cache-${ARCH}" "docker-image-${ARCH}"

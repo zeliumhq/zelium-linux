@@ -511,7 +511,8 @@ siso_cache_flags() {
                 return 1
             fi
             _siso_flags+=(-reapi_address="${_reapi_address}" -reapi_instance=default_instance
-                          -reapi_insecure -re_exec_enable=false -output_local_strategy=full)
+                          -reapi_insecure -re_exec_enable=false -output_local_strategy=full
+                          -config=zelium-generators)
             if [ "$_reapi" = write ]; then
                 _siso_flags+=(-re_cache_enable_write)
             fi
