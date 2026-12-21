@@ -73,11 +73,17 @@ runs:
     - name: Load zelium's CI package
       uses: ./.github/actions/zelium-ci
 
-    # The finished tree with its tarball takes more than the runner image leaves free (the build
-    # jobs make the same room before they take the tree over).
+    # The finished tree with its tarball can take more than a runner leaves free (the build jobs
+    # make the same room before they take the tree over). The most this job holds at once is a
+    # whole tree (about 30 GiB for x86_64) with its archive (about 7 GiB) while it is unpacked,
+    # or that tree with the packaging image and the packages after; repackage.yml's zip of the
+    # archive is gone before then. A runner with 72 GiB free, the room for which a release
+    # build's jobs and the ThinLTO cache check skip the deletions, has that about twice over.
     - name: Free up runner space
       if: runner.environment == 'github-hosted'
       shell: bash
+      env:
+        ZELIUM_CLEANUP_SKIP_GIB: "72"
       run: bash ./.github/scripts/cleanup.sh
 
     - name: Download the build tree

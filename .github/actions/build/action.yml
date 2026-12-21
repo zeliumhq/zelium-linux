@@ -1,36 +1,36 @@
 name: Build zelium part
 description: >-
-  One link of the chained build (build-parts.yml, which zelium's ci/zelium_ci/chain.py writes):
-  takes over the build tree of the job before, checked against the SHA-256 that job reported,
-  prepares or compiles for up to 5 hours under zelium's CI package (`cache run`: the remote
-  compile cache, when it is on, and the build as untrusted code), and hands the tree on as an
-  artifact with its SHA-256. The part that completes the build compares its link with one
-  without the ThinLTO cache itself when it has the time (in-part-check)
+  One link of the chained build (build-parts.yml, which zelium's ci/zelium_ci/chain.py writes).
+  Part 1 prepares the tree in place, in the builder image that ./.github/actions/builder-image
+  loaded into Docker; every later part takes over the build tree of the part before, checked
+  against the SHA-256 that part reported, and loads the builder image the tree names. Each part
+  compiles for up to 5 hours under zelium's CI package (`cache run`: the remote compile cache,
+  when it is on, and the build as untrusted code; the preparation too, without the cache), and
+  hands the tree on as an artifact with its SHA-256. The part that completes the build compares
+  its link with one without the ThinLTO cache itself when it has the time (in-part-check)
 
 inputs:
-  step:
-    description: "'prepare' prepares the tree up to gn gen; 'build' compiles"
-    required: false
-    default: "build"
   final:
     description: "If 'true', this job is the last and fails if it runs out of time"
     required: false
     default: "false"
   pgo:
     description: >-
-      If 'true', the prepare step fetches Helium's PGO profile, else Google's, and fails without
-      either; 'false' builds without PGO
+      Part 1 only. If 'true', the preparation fetches Helium's PGO profile, else Google's, and
+      fails without either; 'false' builds without PGO
     required: false
     default: "true"
   part:
-    description: "This part's number, from 1"
+    description: >-
+      This part's number, from 1. Part 1 prepares the tree; every other part needs the
+      tree-sha256 of the part before
     required: false
     default: "1"
   tree-sha256:
     description: >-
-      The tree-sha256 output of the job before (the prepare job's for the first part): the
+      The tree-sha256 output of the part before ('' for part 1, which prepares the tree): the
       SHA-256 of its build-cache artifact (zelium's `artifact hash` of the directory), which this
-      part checks before it unpacks anything
+      part checks before it unpacks anything. A later part fails without it
     required: false
     default: ""
   thinlto-check:
@@ -54,10 +54,10 @@ inputs:
     default: ""
   cache:
     description: >-
-      The remote compile cache: 'off', 'read' or 'write'. Anything but 'off' also makes the
-      prepare step generate the tree with use_remoteexec=true, which siso needs to look compiles
-      up in a cache; a compile that runs without the cache then builds locally. Only main's
-      builds on a GitHub-hosted runner write (`cache run` reads only otherwise)
+      The remote compile cache: 'off', 'read' or 'write'. Anything but 'off' also makes part 1
+      prepare the tree with use_remoteexec=true, which siso needs to look compiles up in a cache;
+      a compile that runs without the cache then builds locally. Only main's builds on a
+      GitHub-hosted runner write (`cache run` reads only otherwise)
     required: false
     default: "off"
   cache-slot:
@@ -106,8 +106,8 @@ outputs:
     value: ${{ steps.build.outputs.status }}
   tree-sha256:
     description: >-
-      The SHA-256 of the build-cache artifact this job uploaded (`artifact hash`), the prepare
-      job's included
+      The SHA-256 of the build-cache artifact this part uploaded (`artifact hash`), the builder
+      image's digest included when the tree names one (docker-image.sha256)
     value: ${{ steps.tree-upload.outcome == 'success' && steps.tree.outputs.tree-sha256 || '' }}
   manifest-sha256:
     description: "The SHA-256 of the cache manifest this part uploaded for its cache_part job"
@@ -148,82 +148,104 @@ runs:
       shell: bash
       run: bash ./.github/scripts/cleanup.sh
 
+    # Parts 2 and on: the tree of the part before. Part 1 prepares its own (below), and has no
+    # part before; whatever else a part gets without tree-sha256, the check fails it.
     - name: Download the build tree
-      if: inputs.step != 'prepare'
+      if: inputs.part != '1'
       uses: ./.github/actions/download-artifact
       with:
         name: build-cache-${{ env.ARCH }}
         path: ${{ runner.temp }}/zelium-tree-in
 
-    # Before anything reads it: the artifact the job before reported, the prepare job's for the
-    # first part. The builder image's digest is part of that set (docker-image.sha256).
+    # Before anything reads it: the artifact the part before reported. The builder image's digest
+    # is part of that set (docker-image.sha256).
     - name: Check the build tree
-      if: inputs.step != 'prepare'
+      if: inputs.part != '1'
       shell: bash
       env:
         TREE_SHA256: ${{ inputs.tree-sha256 }}
         PART: ${{ inputs.part }}
       run: |
         if [ -z "$TREE_SHA256" ]; then
-          echo "::error::part ${PART} got no tree-sha256 from the job before"
+          echo "::error::part ${PART} got no tree-sha256 from the part before"
           exit 1
         fi
         python3 "$ZELIUM_CI/zelium_ci" artifact verify-set --dir "${RUNNER_TEMP}/zelium-tree-in" \
           --expected-sha256 "$TREE_SHA256"
 
     - name: Download the builder image
-      if: inputs.step != 'prepare'
+      if: inputs.part != '1'
       uses: ./.github/actions/download-artifact
       with:
         name: docker-image-${{ env.ARCH }}
         path: ${{ runner.temp }}/zelium-image
 
-    # The image the prepare job built: its SHA-256 goes along with the tree (docker-image.sha256),
-    # so that every later job loads the image the tree was prepared in.
+    # The image part 1 prepared the tree in: its SHA-256 goes along with the tree
+    # (docker-image.sha256), so that every later job loads the image the tree was prepared in.
     - name: Load the builder image
+      if: inputs.part != '1'
       shell: bash
-      env:
-        STEP: ${{ inputs.step }}
       run: |
         mkdir -p "${RUNNER_TEMP}/zelium-tree-out"
-        sidecar="${RUNNER_TEMP}/zelium-tree-out/docker-image.sha256"
-        if [ "$STEP" = prepare ]; then
-          image=/tmp/zelium-builder.tar
-          (cd "$(dirname "$image")" && sha256sum "$(basename "$image")") > "$sidecar"
-        else
-          image="${RUNNER_TEMP}/zelium-image/zelium-builder.tar"
-          want="$(sed -n 's/^\([0-9a-f]\{64\}\)  zelium-builder\.tar$/\1/p' \
-            "${RUNNER_TEMP}/zelium-tree-in/docker-image.sha256" 2>/dev/null || true)"
-          if [ -z "$want" ]; then
-            echo "::error::the build tree names no builder image (docker-image.sha256)"
-            exit 1
-          fi
-          python3 "$ZELIUM_CI/zelium_ci" artifact verify --expected-sha256 "$want" "$image"
-          cp "${RUNNER_TEMP}/zelium-tree-in/docker-image.sha256" "$sidecar"
+        image="${RUNNER_TEMP}/zelium-image/zelium-builder.tar"
+        want="$(sed -n 's/^\([0-9a-f]\{64\}\)  zelium-builder\.tar$/\1/p' \
+          "${RUNNER_TEMP}/zelium-tree-in/docker-image.sha256" 2>/dev/null || true)"
+        if [ -z "$want" ]; then
+          echo "::error::the build tree names no builder image (docker-image.sha256)"
+          exit 1
         fi
+        python3 "$ZELIUM_CI/zelium_ci" artifact verify --expected-sha256 "$want" "$image"
+        cp "${RUNNER_TEMP}/zelium-tree-in/docker-image.sha256" \
+          "${RUNNER_TEMP}/zelium-tree-out/docker-image.sha256"
         docker load -i "$image"
         rm -f "$image"
 
     - name: Import the build tree
-      if: inputs.step != 'prepare'
+      if: inputs.part != '1'
       shell: bash
       run: |
         bash ./.github/scripts/import-cache.sh \
           "${RUNNER_TEMP}/zelium-tree-in/build-cache-${ARCH}.tar.zst"
         rm -rf "${RUNNER_TEMP}/zelium-tree-in"
 
+    # Part 1 prepares the tree in place: Chromium's sources, Helium's patches, then zelium's, the
+    # PGO profile, GN (prepare_tree in scripts/shared.sh). In the builder image that
+    # ./.github/actions/builder-image loaded into Docker before this action, and as untrusted
+    # code like the compile: zelium's `cache run`, without the remote cache, passes on no
+    # GITHUB_* file, token or cache credential and stops workflow commands. Chromium's tarballs
+    # are deleted afterwards, as export-cache.sh did when a job of its own prepared the tree:
+    # nothing after this reads them, and they are a few GB that swap and the compile can use.
+    - name: Prepare the build tree
+      if: inputs.part == '1'
+      shell: bash
+      env:
+        _ci_step: prepare
+        _with_pgo: ${{ inputs.pgo }}
+        _use_existing_image: true
+        _runner_environment: ${{ runner.environment }}
+        _use_remoteexec: ${{ inputs.cache != 'off' }}
+      run: |
+        python3 "$ZELIUM_CI/zelium_ci" cache run --platform linux --mode off \
+          --cwd "$GITHUB_WORKSPACE" -- bash ./scripts/docker-build.sh
+        if [ -d build ] && [ ! -L build ]; then
+          rm -rf build/download_cache
+        fi
+        df -h .
+
+    # Once the tree is in place, so that its size counts (setup-swap.sh keeps 40 GB free for it
+    # when the swapfile goes on the same disk).
     - name: Add swap
-      if: inputs.step != 'prepare' && runner.environment == 'github-hosted'
+      if: runner.environment == 'github-hosted'
       shell: bash
       run: bash ./.github/scripts/setup-swap.sh
 
-    # The Helium version and helium-linux commit of the tree, which the prepare step wrote (data
-    # from the build container, checked as such): the ThinLTO cache's salt includes it, and with
-    # cache-warm-key auto `cache run` also loads what a cache warm-up of exactly that Helium
+    # The Helium version and helium-linux commit of the tree, which part 1's preparation wrote
+    # (data from the build container, checked as such): the ThinLTO cache's salt includes it, and
+    # with cache-warm-key auto `cache run` also loads what a cache warm-up of exactly that Helium
     # attested (docs/warm-up.md). A release (cache-warm-key '') loads no warm-up's manifests.
     - name: Find the Helium version for the cache warm-up's manifests
       id: helium
-      if: inputs.step != 'prepare' && inputs.cache != 'off'
+      if: inputs.cache != 'off'
       continue-on-error: true
       shell: bash
       env:
@@ -254,7 +276,7 @@ runs:
     # After cleanup.sh, which deletes the runner's tool cache: `cache run` builds reapi-trust-proxy
     # from the CI package's commit.
     - name: Set up Go for reapi-trust-proxy
-      if: inputs.step != 'prepare' && inputs.cache != 'off'
+      if: inputs.cache != 'off'
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version-file: ${{ steps.ci.outputs.root }}/tools/reapi-trust-proxy/go.mod
@@ -269,7 +291,7 @@ runs:
     # restoring twice. A cold link (COLD_LINK) fetches nothing and starts cold.
     - name: Plan the ThinLTO cache
       id: thinlto-plan
-      if: inputs.step != 'prepare' && inputs.cache != 'off' && env.ARCH == 'x86_64'
+      if: inputs.cache != 'off' && env.ARCH == 'x86_64'
       shell: bash
       env:
         SLOT: ${{ inputs.cache-slot }}
@@ -299,23 +321,23 @@ runs:
     # bridge's gateway, and runs the build with none of the runner's files or tokens (no
     # GITHUB_OUTPUT, GITHUB_ENV, GITHUB_PATH, GH_TOKEN or cache credentials, workflow commands
     # stopped). The build reports status=... through ZELIUM_CHILD_OUTPUT. A GitHub-hosted job is
-    # cancelled 6 hours in, which ends the chain: the compile stops 5 h 15 min into the job at the
-    # latest (and after 5 hours of compiling), which leaves 45 minutes to stop the proxy, upload
-    # the manifest, pack the tree and upload it.
+    # cancelled 6 hours in, which ends the chain: the compile stops 5 h 15 min after this action
+    # started at the latest (part 1's preparation counts; the sources and the builder image
+    # before it take a minute or two), and after 5 hours of compiling, which leaves about 45
+    # minutes to stop the proxy, upload the manifest, hand the builder image on (part 1), pack the
+    # tree and upload it.
     - name: Build
       id: build
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
-        STEP: ${{ inputs.step }}
-        CACHE: ${{ inputs.step == 'prepare' && 'off' || inputs.cache }}
+        CACHE: ${{ inputs.cache }}
         SLOT: ${{ inputs.cache-slot }}
         MIN_EPOCH: ${{ inputs.cache-min-epoch }}
         WARM_KEY: ${{ steps.helium.outputs.warm-key }}
         THINLTO_OUT: ${{ steps.thinlto-plan.outputs.out }}
         THINLTO_BASE_IN: ${{ steps.thinlto-plan.outputs.base-in }}
-        _ci_step: ${{ inputs.step }}
-        _with_pgo: ${{ inputs.pgo }}
+        _ci_step: build
         _use_existing_image: true
         _gha_final: ${{ inputs.final }}
         _runner_environment: ${{ runner.environment }}
@@ -329,10 +351,8 @@ runs:
         ZELIUM_CACHE_CLIENT_CERT: ${{ inputs.cache-client-cert }}
         ZELIUM_CACHE_CLIENT_KEY: ${{ inputs.cache-client-key }}
       run: |
-        if [ "$STEP" != prepare ]; then
-          _task_deadline=$((${ZELIUM_JOB_STARTED_AT:-$(date +%s)} + 315 * 60))
-          export _task_deadline
-        fi
+        _task_deadline=$((${ZELIUM_JOB_STARTED_AT:-$(date +%s)} + 315 * 60))
+        export _task_deadline
         args=(--platform linux --mode "$CACHE" --slot "$SLOT" --zelium-root "$ZELIUM_CI_ROOT"
               --manifest-out "${RUNNER_TEMP}/zelium-cache-manifest/ac.new.zst"
               --min-epoch "$MIN_EPOCH" --revoked-file "$ZELIUM_CI/revoked.txt"
@@ -428,6 +448,34 @@ runs:
         fi
         echo "keep-tree=${here}" >> "$GITHUB_OUTPUT"
 
+    # Part 1 hands the builder image it prepared the tree in on (docker-image-<arch>) only when a
+    # later job loads it: the next part (status running), or build-parts.yml's thinlto_check
+    # after a completed build whose link this part did not compare (RELINK, as below). Its
+    # SHA-256 goes into the tree's set (docker-image.sha256) before the tree is hashed, so that
+    # tree-sha256 binds it; every later part copies that file on. The image itself leaves the
+    # disk before the tree is packed.
+    - name: Save the builder image
+      id: image
+      if: >-
+        ${{ inputs.part == '1' && (steps.build.outputs.status == 'running'
+        || (inputs.thinlto-check == 'true' && steps.build.outputs.thinlto-base != ''
+        && steps.build.outputs.thinlto-base != 'cold' && steps.in-part.outputs.keep-tree != 'true')) }}
+      shell: bash
+      run: |
+        mkdir -p "${RUNNER_TEMP}/zelium-tree-out" "${RUNNER_TEMP}/zelium-image-out"
+        docker save -o "${RUNNER_TEMP}/zelium-image-out/zelium-builder.tar" zelium-builder:trixie-slim
+        (cd "${RUNNER_TEMP}/zelium-image-out" && sha256sum zelium-builder.tar) \
+          > "${RUNNER_TEMP}/zelium-tree-out/docker-image.sha256"
+        cat "${RUNNER_TEMP}/zelium-tree-out/docker-image.sha256"
+
+    - name: Upload the builder image
+      if: steps.image.outcome == 'success'
+      uses: ./.github/actions/upload-artifact
+      with:
+        name: docker-image-${{ env.ARCH }}
+        path: ${{ runner.temp }}/zelium-image-out/zelium-builder.tar
+        retention-days: 3
+
     # The whole tree, unless only the package job reads it: a completed release build whose link
     # no thinlto_check job compares. A part that compares its own link keeps its tree on the
     # disk while tar packs it (KEEP_TREE).
@@ -440,7 +488,8 @@ runs:
           && steps.build.outputs.thinlto-base != 'cold' && steps.in-part.outputs.keep-tree != 'true' }}
         KEEP_TREE: ${{ steps.in-part.outputs.keep-tree == 'true' }}
       run: |
-        rm -rf "${RUNNER_TEMP}/zelium-thinlto-pack"
+        rm -rf "${RUNNER_TEMP}/zelium-thinlto-pack" "${RUNNER_TEMP}/zelium-image-out"
+        mkdir -p "${RUNNER_TEMP}/zelium-tree-out"
         bash ./.github/scripts/export-cache.sh \
           "${RUNNER_TEMP}/zelium-tree-out/build-cache-${ARCH}.tar.zst"
 

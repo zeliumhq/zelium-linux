@@ -64,6 +64,24 @@ def section_keys(text, section):
     return set(re.findall(r'^  ([a-z0-9-]+):', match[1], re.M)) if match else set()
 
 
+def action_steps(text):
+    """[(name, body)] of a composite action's steps, in order, without YAML: body is the step's
+    lines after its name"""
+    steps = text.split('\nruns:\n', 1)[1]
+    return [(match[1], match[2]) for match in re.finditer(
+        r'^    - name: (.+)\n((?:(?!    - ).*\n)*)', steps, re.M)]
+
+
+def step_if(body):
+    """A step's if: condition, folded onto one line ('' without one)"""
+    match = re.search(r'^      if: (?:>-\n((?:        .*\n)+)|(.*)\n)', body, re.M)
+    if not match:
+        return ''
+    text = match[1] if match[1] is not None else match[2]
+    text = ' '.join(text.split())
+    return text[4:-3].strip() if text.startswith('${{') and text.endswith('}}') else text
+
+
 class CompositeContractTest(unittest.TestCase):
     def test_actions_take_and_give_what_the_chain_uses(self):
         contract = chain_contract((WORKFLOWS / 'build-parts.yml').read_text())
@@ -100,17 +118,141 @@ class CompositeContractTest(unittest.TestCase):
                 self.assertIn('--min-epoch "$', step[0])
                 self.assertRegex(step[0], r'--revoked-file "?[$A-Za-z_{}/]*revoked\.txt')
 
-    def test_every_part_checks_the_tree_it_was_handed(self):
-        # The first part too: the prepare job reports its tree's digest like every part.
+    def test_first_part_prepares_the_tree_in_place(self):
+        # Part 1 takes over no tree and no image: it prepares the tree, in the builder image that
+        # build-parts.yml loaded into Docker before the action, as untrusted code without the
+        # cache, before anything reads build/release.env or compiles.
+        steps = action_steps((ACTIONS / 'build/action.yml').read_text())
+        names = [name for name, _ in steps]
+        conditions = dict((name, step_if(body)) for name, body in steps)
+        bodies = dict(steps)
+        for name in ('Download the build tree', 'Check the build tree',
+                     'Download the builder image', 'Load the builder image',
+                     'Import the build tree'):
+            with self.subTest(step=name):
+                self.assertEqual(conditions[name], "inputs.part != '1'")
+        prepare = bodies['Prepare the build tree']
+        self.assertEqual(conditions['Prepare the build tree'], "inputs.part == '1'")
+        self.assertIn('cache run --platform linux --mode off', prepare)
+        self.assertIn('--cwd "$GITHUB_WORKSPACE" -- bash ./scripts/docker-build.sh', prepare)
+        for line in ('_ci_step: prepare', '_with_pgo: ${{ inputs.pgo }}',
+                     '_use_existing_image: true',
+                     '_runner_environment: ${{ runner.environment }}',
+                     "_use_remoteexec: ${{ inputs.cache != 'off' }}"):
+            self.assertIn(f'\n        {line}\n', prepare)
+        self.assertNotIn('GH_TOKEN', prepare)
+        self.assertNotIn('ZELIUM_CACHE_', prepare)
+        self.assertIn('rm -rf build/download_cache', prepare)
+        for later in ('Add swap', "Find the Helium version for the cache warm-up's manifests",
+                      'Plan the ThinLTO cache', 'Build'):
+            with self.subTest(after=later):
+                self.assertLess(names.index('Prepare the build tree'), names.index(later))
+                self.assertNotIn('inputs.part', conditions[later])
+        # The compile, every part's.
+        self.assertIn('\n        _ci_step: build\n', bodies['Build'])
         text = (ACTIONS / 'build/action.yml').read_text()
-        step = text.split('- name: Check the build tree\n', 1)[1].split('\n    - name:', 1)[0]
-        self.assertIn("if: inputs.step != 'prepare'", step)
-        self.assertNotRegex(step, r'PART.*(==|=) *"?1')
-        self.assertIn('--expected-sha256 "$TREE_SHA256"', step)
+        self.assertNotIn('inputs.step', text)
+        self.assertNotIn('step', section_keys(text, 'inputs'))
+        self.assertIn('pgo', section_keys(text, 'inputs'))
+        self.assertNotIn('/tmp/zelium-builder.tar', text)
+
+    def test_later_parts_check_the_tree_and_the_image_they_were_handed(self):
+        # Parts 2 and on never go by an empty tree-sha256: the check fails without one, and no
+        # step is skipped for want of it.
+        text = (ACTIONS / 'build/action.yml').read_text()
+        self.assertNotRegex(text, r"inputs\.tree-sha256 *[!=]=")
+        bodies = dict(action_steps(text))
+        check = bodies['Check the build tree']
+        self.assertRegex(check, r'if \[ -z "\$TREE_SHA256" \]; then\n.*::error::.*\n *exit 1\n')
+        self.assertIn('artifact verify-set --dir "${RUNNER_TEMP}/zelium-tree-in"', check)
+        self.assertIn('--expected-sha256 "$TREE_SHA256"', check)
+        load = bodies['Load the builder image']
+        self.assertIn('"${RUNNER_TEMP}/zelium-tree-in/docker-image.sha256"', load)
+        self.assertIn('artifact verify --expected-sha256 "$want" "$image"', load)
+        self.assertLess(load.index('artifact verify'), load.index('docker load'))
+        # The digest goes on with the tree, so that the part after loads the same image.
+        self.assertRegex(load, r'cp "\$\{RUNNER_TEMP\}/zelium-tree-in/docker-image\.sha256" \\\n'
+                               r' *"\$\{RUNNER_TEMP\}/zelium-tree-out/docker-image\.sha256"')
+        # build-parts.yml: part 1 gets '' (setup has no tree-sha256), every later part the one of
+        # the part before.
         parts = (WORKFLOWS / 'build-parts.yml').read_text()
-        prep = parts.split('\n  prep:\n', 1)[1].split('\n  build_part_1:\n', 1)[0]
-        self.assertIn('tree-sha256: ${{ steps.build.outputs.tree-sha256 }}', prep)
-        self.assertIn('needs: [setup, prep]', parts.split('\n  build_part_1:\n', 1)[1])
+        self.assertNotIn('\n  prep:\n', parts)
+        first = parts.split('\n  build_part_1:\n', 1)[1].split('\n  cache_part_1:\n', 1)[0]
+        self.assertIn('needs: [setup]', first)
+        self.assertIn("tree-sha256: ${{ join(needs.*.outputs.tree-sha256, '') }}", first)
+        self.assertIn('pgo: ${{ inputs.pgo }}', first)
+        self.assertNotIn('step:', first.replace('steps:', ''))
+
+    def test_first_part_hands_the_image_on_only_when_a_later_job_loads_it(self):
+        text = (ACTIONS / 'build/action.yml').read_text()
+        steps = action_steps(text)
+        names = [name for name, _ in steps]
+        bodies = dict(steps)
+        relink = ("inputs.thinlto-check == 'true' && steps.build.outputs.thinlto-base != '' && "
+                  "steps.build.outputs.thinlto-base != 'cold' && "
+                  "steps.in-part.outputs.keep-tree != 'true'")
+        # The export's RELINK (thinlto_check will load the image) is the same condition.
+        export = bodies['Export the build tree']
+        found = re.search(r'RELINK: >-\n((?:          .*\n)+)', export)
+        self.assertEqual(' '.join(found[1].split())[4:-3].strip(), relink)
+        save = bodies['Save the builder image']
+        self.assertEqual(step_if(save), f"inputs.part == '1' && "
+                                        f"(steps.build.outputs.status == 'running' || ({relink}))")
+        self.assertIn('id: image', save)
+        self.assertIn('docker save -o "${RUNNER_TEMP}/zelium-image-out/zelium-builder.tar" '
+                      'zelium-builder:trixie-slim', save)
+        self.assertIn('mkdir -p "${RUNNER_TEMP}/zelium-tree-out" "${RUNNER_TEMP}/zelium-image-out"',
+                      save)
+        self.assertRegex(save, r'sha256sum zelium-builder\.tar\) \\\n *> "\$\{RUNNER_TEMP\}/'
+                               r'zelium-tree-out/docker-image\.sha256"')
+        upload = bodies['Upload the builder image']
+        self.assertEqual(step_if(upload), "steps.image.outcome == 'success'")
+        self.assertIn('uses: ./.github/actions/upload-artifact', upload)
+        self.assertIn('name: docker-image-${{ env.ARCH }}', upload)
+        self.assertIn('path: ${{ runner.temp }}/zelium-image-out/zelium-builder.tar', upload)
+        self.assertIn('retention-days: 3', upload)
+        # After the comparison's plan (keep-tree), before the tree is packed and hashed: the
+        # tree's set names the image, and the image is off the disk while tar packs.
+        for earlier, later in (('Build', 'Save the builder image'),
+                               ('Plan the comparison of the link', 'Save the builder image'),
+                               ('Save the builder image', 'Upload the builder image'),
+                               ('Upload the builder image', 'Export the build tree'),
+                               ('Export the build tree', 'Hash the build tree')):
+            with self.subTest(earlier=earlier, later=later):
+                self.assertLess(names.index(earlier), names.index(later))
+        self.assertLess(export.index('"${RUNNER_TEMP}/zelium-image-out"'),
+                        export.index('export-cache.sh'))
+        self.assertLess(export.index('mkdir -p "${RUNNER_TEMP}/zelium-tree-out"'),
+                        export.index('export-cache.sh'))
+        # Nothing else in the action writes the image's digest or uploads an image.
+        self.assertEqual(text.count('docker save'), 1)
+        self.assertEqual(text.count('name: docker-image-'), 2)
+
+    def test_packaging_skips_the_cleanup_only_with_room_to_spare(self):
+        # A whole x86_64 tree (about 30 GiB) next to its archive (about 7 GiB) is the most the
+        # package job holds; 72 GiB is the threshold of the other jobs that hold a whole tree.
+        text = (ACTIONS / 'package/action.yml').read_text()
+        cleanup = dict(action_steps(text))['Free up runner space']
+        self.assertIn('ZELIUM_CLEANUP_SKIP_GIB: "72"', cleanup)
+        self.assertIn('run: bash ./.github/scripts/cleanup.sh', cleanup)
+        check = dict(action_steps((ACTIONS / 'thinlto-check/action.yml').read_text()))
+        self.assertIn('ZELIUM_CLEANUP_SKIP_GIB: "72"', check['Free up runner space'])
+        script = (ROOT / '.github/scripts/cleanup.sh').read_text()
+        self.assertIn('skip_gib="${ZELIUM_CLEANUP_SKIP_GIB:-}"', script)
+
+    def test_repackaging_reads_the_inputs_of_a_job_the_chain_has(self):
+        # check-build-run.sh trusts the run's inputs as the runner logged them at the top of the
+        # first build part's log, the job that prepares the tree.
+        script = (ROOT / '.github/scripts/check-build-run.sh').read_text()
+        match = re.search(r'"Build \$\{ARCH\} \(chained jobs\) / ([^"]+)"', script)
+        self.assertIsNotNone(match)
+        parts = (WORKFLOWS / 'build-parts.yml').read_text()
+        first = parts.split('\n  build_part_1:\n', 1)[1].split('\n  cache_part_1:\n', 1)[0]
+        self.assertRegex(first, rf'^    name: {re.escape(match[1])}\n')
+        self.assertNotIn('Prepare the tree', script)
+        caller = (WORKFLOWS / 'build.yml').read_text()
+        for arch in ('x86_64', 'arm64'):
+            self.assertIn(f'\n    name: Build {arch} (chained jobs)\n', caller)
 
     def test_trees_are_checked_before_they_are_unpacked(self):
         for name in ('build', 'thinlto-check', 'package'):

@@ -3,10 +3,10 @@
 name: Build (chained jobs)
 
 # The build in 4 parts of up to 6 hours that hand the tree on as an artifact; chain.py says
-# who may do what. prep, build_part_N, thinlto_check, package and smoke run the build's code;
-# setup, cache_part_N, thinlto, gate, gpg_sign and attest run zelium's CI package, of the pinned
+# who may do what. build_part_N, thinlto_check, package and smoke run the build's code; setup,
+# cache_part_N, thinlto, gate, gpg_sign and attest run zelium's CI package, of the pinned
 # submodule, which setup checks is on zelium's main. Every job runs on a GitHub-hosted runner:
-# runs-on is one of GitHub's standard labels, which prep checks before anything is built.
+# runs-on is one of GitHub's standard labels, which build_part_1 checks before anything is built.
 
 defaults:
   run:
@@ -192,41 +192,12 @@ jobs:
           --eligible "$ELIGIBLE" --why-not "$WHY_NOT"
           --legacy-job 'Check the ThinLTO cache'
 
-  prep:
-    name: Prepare the tree
-    if: contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on)
-    runs-on: ${{ inputs.runs-on }}
-    timeout-minutes: 360
-    outputs:
-      tree-sha256: ${{ steps.build.outputs.tree-sha256 }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/sources
-        with:
-          zelium-ref: ${{ inputs.zelium-ref }}
-      # A release builds its image from scratch and leaves the Actions cache alone.
-      - uses: ./.github/actions/builder-image
-        with:
-          outputs: type=docker,dest=/tmp/zelium-builder.tar
-          no-cache: ${{ env.RELEASE_BUILD == 'true' }}
-      - uses: ./.github/actions/upload-artifact
-        with:
-          name: docker-image-${{ inputs.arch }}
-          path: /tmp/zelium-builder.tar
-          retention-days: 3
-      - uses: ./.github/actions/build
-        id: build
-        with:
-          step: prepare
-          pgo: ${{ inputs.pgo }}
-          cache: ${{ env.ZELIUM_CACHE }}
-
   build_part_1:
     name: Build, part 1
-    needs: [setup, prep]
-    if: "!cancelled() && needs.setup.result == 'success' && needs.prep.result == 'success'"
+    needs: [setup]
+    if: >-
+      !cancelled() && needs.setup.result == 'success' &&
+      contains(fromJSON('["ubuntu-latest","ubuntu-24.04","ubuntu-22.04"]'), inputs.runs-on)
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 360
     env:
@@ -239,18 +210,32 @@ jobs:
       thinlto-base: ${{ steps.build.outputs.thinlto-base }}
       thinlto-base-out: ${{ steps.build.outputs.thinlto-base-out }}
       thinlto-verdict: ${{ steps.build.outputs.thinlto-verdict }}
-    # The tree (and what the link starts from) of the job before: the only job of needs with
-    # that output. The part that completes the build compares its link itself when it has the
-    # time (in-part-check); thinlto_check does it otherwise.
+    # The tree (and what the link starts from) of the part before: the only job of needs with
+    # that output, so '' for part 1, which prepares the tree. The part that completes the build
+    # compares its link itself when it has the time (in-part-check); thinlto_check does it
+    # otherwise.
     steps: &part-steps
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      # Part 1 only: the sources, and the builder image loaded into Docker, which
+      # the build action prepares the tree in. A release builds its image from scratch and
+      # leaves the Actions cache alone.
+      - uses: ./.github/actions/sources
+        if: env.ZELIUM_PART == '1'
+        with:
+          zelium-ref: ${{ inputs.zelium-ref }}
+      - uses: ./.github/actions/builder-image
+        if: env.ZELIUM_PART == '1'
+        with:
+          outputs: type=docker
+          no-cache: ${{ env.RELEASE_BUILD == 'true' }}
       - uses: ./.github/actions/build
         id: build
         with:
           part: ${{ env.ZELIUM_PART }}
           final: ${{ env.ZELIUM_PART == '4' }}
+          pgo: ${{ inputs.pgo }}
           tree-sha256: ${{ join(needs.*.outputs.tree-sha256, '') }}
           thinlto-check: ${{ needs.setup.outputs.check }}
           in-part-check: true

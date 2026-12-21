@@ -125,7 +125,7 @@ without a pull request, follows zelium's `main` only.
 | Workflow | What it does |
 |---|---|
 | `build.yml` | The build. Run by hand: architecture, runner, mode, PGO, remote cache, release or not |
-| `build-parts.yml` | Called by `build.yml` once per architecture: a plan, a prepare job, four chained build jobs of up to 5 h, a link without the [ThinLTO cache](#thinlto-cache) when one is due and the last part had no time for it, a package job, the [smoke test](#smoke-test), and the jobs that sign (below). Written by zelium's `chain` (`ci/zelium_ci/chain.py` in zelium), which `lint.yml` checks: change it there, not here |
+| `build-parts.yml` | Called by `build.yml` once per architecture: a plan, four chained build jobs of up to 5 h (the first prepares the tree before it compiles), a link without the [ThinLTO cache](#thinlto-cache) when one is due and the last part had no time for it, a package job, the [smoke test](#smoke-test), and the jobs that sign (below). Written by zelium's `chain` (`ci/zelium_ci/chain.py` in zelium), which `lint.yml` checks: change it there, not here |
 | `repackage.yml` | Packages the build tree a `build.yml` run left behind (its `build-cache-<arch>`) without compiling: [below](#packaging-a-finished-build-again) |
 | `verify.yml` | Prepares the tree without compiling (about 30 min), on pull requests and after `bump.yml` |
 | `smoke.yml` | Starts a build's packages on a fresh GitHub-hosted runner before they are released: [below](#smoke-test) |
@@ -203,7 +203,7 @@ the run uploaded it, and leaves the artifact where it is.
 The packages are signed, attested and releasable only for a run that `build.yml` would release
 itself (`check-build-run.sh`): `build.yml` started on `main` at a commit of `main`, every job on a
 GitHub-hosted `ubuntu-latest`, `ubuntu-24.04` or `ubuntu-22.04` runner, the pinned zelium (an empty
-`zelium-ref`, as the runner logged the run's inputs before the prepare job's first step), and
+`zelium-ref`, as the runner logged the run's inputs before the first build part's first step), and
 `repackage.yml` running on `main`. Anything else is packaged without a signature or provenance,
 and `do-release` stops it before packaging. The attestations name `repackage.yml` instead of
 `build-parts.yml`, and so does the release's check. As in `build-parts.yml`, the package job signs
@@ -276,8 +276,10 @@ A Chromium official build (ThinLTO, CFI) is heavy for GitHub's standard runners:
   and `download-artifact`), the builder image twice (`.github/actions/builder-image`), and git,
   Chromium's tarballs, the PGO profiles and the packaging image's downloads a few times, minutes
   apart (zelium's `retry`). A part stops compiling 5 h 15 min into its job at the latest, which
-  leaves slow downloads no way to crowd out handing the tree on before the 6 h limit. The builder
-  image artifact is kept 3 days, long enough for all four parts.
+  leaves slow downloads no way to crowd out handing the tree on before the 6 h limit. The first
+  part prepares the tree where it compiles, in the builder image it loaded into Docker, and hands
+  that image on as an artifact (kept 3 days, long enough for all four parts) only when a later
+  job loads it: the next part, or the ThinLTO cache check on a fresh runner.
 - The builder image is pulled when `docker/builder-image.digest` names one that
   `builder-image.yml` published for the current `docker/build.Dockerfile`, and only once
   `gh attestation verify` finds `builder-image.yml` on `main` attested it on a GitHub-hosted
@@ -286,12 +288,12 @@ A Chromium official build (ThinLTO, CFI) is heavy for GitHub's standard runners:
   `ghcr.io/zeliumhq/zelium-linux-builder` has to be public for the build jobs to pull it.
   Otherwise each build builds the image, with a buildkit pinned to its digest: releases and
   `release-check` from scratch (`no-cache`), without the layers that other builds keep in the
-  Actions cache, and save none. On runners with at least 72 GiB free, release builds and the
-  ThinLTO cache check skip the disk cleanup. Each unfinished part still transfers the full tree.
-  On a tight disk, tar removes files as it packs them. When no comparison is due, only packaging
-  inputs travel to the package job. These include the unstripped binaries for the symbols zip,
-  runtime files, locales, icons, GN arguments and release metadata. Builds that can require
-  another link keep their full tree.
+  Actions cache, and save none. On runners with at least 72 GiB free, release builds, the ThinLTO
+  cache check and the package job skip the disk cleanup. Each unfinished part still transfers the
+  full tree. On a tight disk, tar removes files as it packs them. When no comparison is due, only
+  packaging inputs travel to the package job. These include the unstripped binaries for the
+  symbols zip, runtime files, locales, icons, GN arguments and release metadata. Builds that can
+  require another link keep their full tree.
 - `setup-swap.sh`, right before each compile,
   tops swap up to 16 GB on runners with less than 32 GB of memory, so that the LTO link of
   `chrome` survives on a 7 GB runner, slowly. The swapfile goes on the runner's temporary disk if
@@ -334,7 +336,7 @@ its own, and its workflow commands are not acted on.
   A manifest that GitHub says isn't attested so (no attestation, or one that fails this policy)
   is replaced by the next write build that compiles anything; one that couldn't be checked (an
   API or network error) or loaded is kept, and a build that added no results replaces nothing.
-- Who may sign: the build jobs (`prep`, `build_part_N`, `thinlto_check`, `package`) run the
+- Who may sign: the build jobs (`build_part_N`, `thinlto_check`, `package`) run the
   code they build and get `contents: read` and `attestations: read` only, with the checkout
   mounted read-only in the container except for `build/`. Each part that compiled something
   hands its manifest on as an artifact of its own; `cache_part_N`, a GitHub-hosted job with no

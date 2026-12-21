@@ -16,7 +16,7 @@
 #              main; the run was build.yml started on main, at a commit of main; every job of every
 #              attempt ran on a GitHub-hosted runner of the labels build-parts.yml signs on; and it
 #              built the pinned zelium (an empty zelium-ref, as the runner logged its inputs before
-#              the first step of the build's prepare job, so before any build code ran)
+#              the first step of the build's first part, so before any build code ran)
 # With DO_RELEASE=true, an untrusted run fails the check. Needs GH_TOKEN with actions: read and
 # the history of main (actions/checkout with fetch-depth: 0), and zelium's CI package
 # (.github/actions/zelium-ci).
@@ -115,15 +115,17 @@ gh_api --paginate \
     --jq '.jobs[] | select(.runner_name != null and .runner_name != "")
           | [.id, .name, (.runner_group_name // "none"), (.labels | tojson)] | @tsv'
 mv "$tmp/out" "$tmp/jobs.tsv"
-prep_job=''
+# The first build part, which prepares the tree; a run from before that, whose tree a job of its
+# own prepared, has it too. The inputs are the same in every attempt.
+first_job=''
 while IFS=$'\t' read -r job_id job_name group labels; do
     if [ "$group" != "GitHub Actions" ] \
         || ! jq -e --argjson hosted "$hosted_labels" \
             'length > 0 and all(.[]; IN($hosted[]))' <<< "$labels" >/dev/null; then
         reasons+=("job '${job_name}' ran on ${labels} (runner group ${group}), not on a GitHub-hosted ubuntu runner")
     fi
-    if [ -z "$prep_job" ] && [ "$job_name" = "Build ${ARCH} (chained jobs) / Prepare the tree" ]; then
-        prep_job="$job_id"
+    if [ -z "$first_job" ] && [ "$job_name" = "Build ${ARCH} (chained jobs) / Build, part 1" ]; then
+        first_job="$job_id"
     fi
 done < "$tmp/jobs.tsv"
 
@@ -131,18 +133,18 @@ done < "$tmp/jobs.tsv"
 # called workflow at the top of each job's log, before it runs any step; the build code runs in
 # later steps, and only what comes before "Complete job name:" counts.
 zelium_ref='(unknown)'
-if [ -z "$prep_job" ]; then
-    reasons+=("the run has no prepare job of build-parts.yml that ran")
+if [ -z "$first_job" ]; then
+    reasons+=("the run has no first build part of build-parts.yml that ran")
 else
     if retry3 curl -fsSL --retry 3 -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
-            -o "$tmp/prep.log" "${api}/repos/${repo}/actions/jobs/${prep_job}/logs"; then
+            -o "$tmp/first.log" "${api}/repos/${repo}/actions/jobs/${first_job}/logs"; then
         sed -E -e 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z //' -e 's/\x1b\[[0-9;]*m//g' \
-                -e 's/\r$//' "$tmp/prep.log" \
+                -e 's/\r$//' "$tmp/first.log" \
             | sed -n '1,/^Complete job name:/p' > "$tmp/header.txt"
         uses_line="Uses: ${repo}/.github/workflows/build-parts.yml@refs/heads/main (${head_sha})"
         if ! grep -qxF "$uses_line" "$tmp/header.txt"; then
-            reasons+=("the prepare job's log doesn't say it ran build-parts.yml of main at ${head_sha:0:12}")
+            reasons+=("the first build part's log doesn't say it ran build-parts.yml of main at ${head_sha:0:12}")
         fi
         inputs_block="$(sed -n '/^##\[group\] *Inputs$/,/^##\[endgroup\]$/p' "$tmp/header.txt")"
         if grep -qx '  release-check: true' <<< "$inputs_block"; then
@@ -158,10 +160,10 @@ else
             zelium_ref="$(grep -E '^  zelium-ref: ' <<< "$inputs_block" | head -1 | cut -d' ' -f4-)"
             reasons+=("the run built zelium-ref ${zelium_ref}, not the pinned zelium")
         else
-            reasons+=("the prepare job's log doesn't show the run's zelium-ref")
+            reasons+=("the first build part's log doesn't show the run's zelium-ref")
         fi
     else
-        reasons+=("the prepare job's log could not be read")
+        reasons+=("the first build part's log could not be read")
     fi
 fi
 

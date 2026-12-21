@@ -9,7 +9,7 @@ df -h / /mnt 2>/dev/null || df -h /
 # A completed x86_64 tree is about 30 GiB. Keep room for the incoming
 # archive, swap and temporary files even on runners with a single disk:
 # a job that finds ZELIUM_CLEANUP_SKIP_GIB free already (72 for a release build's jobs; the
-# ThinLTO cache check sets it too) skips the few minutes the deletions take.
+# ThinLTO cache check and the package job set it too) skips the few minutes the deletions take.
 skip_gib="${ZELIUM_CLEANUP_SKIP_GIB:-}"
 if [ -z "$skip_gib" ] && [ "${RELEASE_BUILD:-}" = true ]; then
     skip_gib=72
