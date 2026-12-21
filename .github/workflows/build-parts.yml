@@ -243,7 +243,7 @@ jobs:
           cache: ${{ needs.setup.outputs.trusted-zelium == 'true' && env.ZELIUM_CACHE || 'off' }}
           cache-slot: ${{ env.ZELIUM_CACHE_SLOT }}
           cache-min-epoch: ${{ env.ZELIUM_CACHE_MIN_EPOCH }}
-          cache-warm-key: ${{ env.RELEASE_BUILD != 'true' && 'auto' || '' }}
+          cache-warm-key: ${{ !inputs.repro && 'auto' || '' }}
           thinlto-base-in: ${{ join(needs.*.outputs.thinlto-base-out, '') }}
           cache-endpoint: >-
             ${{ needs.setup.outputs.trusted-zelium == 'true' && env.ZELIUM_CACHE != 'off'
