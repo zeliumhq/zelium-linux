@@ -130,6 +130,56 @@ published.
 `warm-key` it shows whether the warm-up's manifests verify and load, before the official build
 needs them.
 
+## The development build's warm-up (profile dev)
+
+`profile=dev` warms the cache for zelium's development build instead: `flags.dev.gn`, built in
+`out/Dev` the way zelium's `scripts/build` builds it (zelium's `docs/development.md`). A
+development build of the same zelium and Helium that reads the cache then takes its compiles from
+there instead of compiling Chromium from scratch. Run it once the zelium this repository pins is
+on the release, after that release's official warm-up and build, so that the two don't compete for
+the organization's job slots:
+
+```sh
+gh workflow run warm-helium-cache.yml -R zeliumhq/zelium-linux --ref main \
+    -f helium-tag=0.23.4.1 -f profile=dev -f shards=12
+```
+
+prep fails at once when the pinned zelium's `helium-linux` is not at the release's commit. An
+action's digest covers the compile command, the build directory's name and every input, so prep
+(`prepare_tree_dev` in `scripts/shared.sh`) makes the tree that `scripts/build` makes, not the
+official one:
+
+- every patch of zelium, strictly (`scripts/sync_patches.py`, `--fuzz=0`), with its `chromium/`
+  files, branding and translations, and no domain substitution, which rewrites thousands of
+  Chromium's sources;
+- no PGO profile;
+- `scripts/build`'s GN args, Helium's `flags.gn`, `flags.linux.gn` and zelium's `flags.dev.gn`
+  merged in first-set order as `name=value` (`gn-args --order first --style compact`), with
+  `use_remoteexec=true` after them. It changes no compile command, and siso looks nothing up
+  without it. Checked on 2026-12-21 with `gn gen` of the development build's args with and
+  without it: every `obj/` ninja file came out the same, and only TypeScript steps got more
+  declared inputs;
+- `out/Dev`, the build directory `scripts/build` uses.
+
+The development build's compile commands name files relative to `out/Dev` only, so the tree's
+own path does not matter: on 2026-12-21 no C or C++ flag in its ninja files and no generated C or
+C++ source of a finished development build held the tree's absolute path. The shards compile
+`chrome`, the one target `scripts/build` builds, and publish to
+`linux-x86_64-dev[_e<N>].helium-<key>.shard-<n>`, signed by `warm-helium-shard.yml` like the
+official warm-up's. No official build loads them: a build loads warm-up slots under its own slot
+only (`linux-x86_64-official…`).
+
+A development build reads them as a build part reads its own: `cache pull-manifests --platform
+linux --mode read --slot linux-x86_64-dev --warm-key <key>` (zelium's CI package) pulls the
+shards' manifests and verifies each with `gh attestation verify`, `reapi-trust-proxy serve
+-expected-slot linux-x86_64-dev -load-ac-slot SLOT=PATH …` serves the verified ones without
+`-allow-write`, and siso gets the read-mode flags of zelium's `siso.flags` against it: the shards'
+own without `-re_cache_enable_write` (`-reapi_instance=default_instance`,
+`-config=zelium-generators`, `-re_exec_enable=false`), and `-local_jobs` for its own compiles,
+since autoninja passes `-j` on as `-remote_jobs` once `use_remoteexec` is set. The key is the
+Helium version and the first 12 hex digits of the helium-linux commit, as for the official
+warm-up.
+
 ## Porting it to another platform
 
 Everything platform-specific is in four places; the rest carries over as it is:

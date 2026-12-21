@@ -503,6 +503,55 @@ prepare_tree_warm() {
     write_release_info || return
 }
 
+# ---- The development build's cache warm-up (warm-helium-cache.yml with profile dev) ----
+#
+# The tree of zelium's development build, as zelium's scripts/build makes it (its
+# docs/development.md), so that a development build of the same zelium and Helium that reads the
+# remote compile cache finds its compiles there. An action's digest covers the build directory's
+# name, the compile command and every input, so the tree differs from the official one where
+# scripts/build's does: no domain substitution and no PGO profile, zelium's patches all applied
+# (zelium has to be on this Helium already), the GN args of scripts/build (Helium's flags.gn,
+# helium-linux's flags.linux.gn, then zelium's flags.dev.gn, merged in first-set order as
+# name=value) with use_remoteexec=true after them, and out/Dev. use_remoteexec changes no compile
+# command on Linux, but siso looks nothing up without it.
+
+_dev_out=out/Dev
+
+# Points _out_dir at the development build's directory.
+use_dev_out_dir() {
+    _out_dir="${_src_dir}/${_dev_out}"
+}
+
+write_gn_args_dev() {
+    mkdir -p "${_out_dir}" || return
+    zelium_ci gn-args --order first --style compact \
+        "${_main_repo}/flags.gn" \
+        "${_platform_dir}/flags.linux.gn" \
+        "${_zelium_dir}/flags.dev.gn" \
+        --set use_remoteexec=true > "${_out_dir}/args.gn" || return
+    cat "${_out_dir}/args.gn"
+}
+
+prepare_tree_dev() {
+    use_dev_out_dir
+    check_sources || return
+    if [ ! -f "${_zelium_dir}/flags.dev.gn" ]; then
+        echo "missing ${_zelium_dir}/flags.dev.gn: this zelium has no development build" >&2
+        return 1
+    fi
+    fetch_sources || return
+    helium_patches || return
+    helium_resources || return
+    helium_version || return
+    zelium_patches || return
+    zelium_branding || return
+    apply_translations || return
+    write_gn_args_dev || return
+    (cd "${_src_dir}" && ./buildtools/linux64/gn gen "${_dev_out}" --fail-on-unused-args) || return
+    echo dev > "${_build_dir}/warm-variant"
+    write_release_info || return
+}
+
 # siso's flags for the remote compile cache, in the array _siso_flags (zelium_ci's `siso-flags`):
 # none unless the tree was generated with use_remoteexec=true (_use_remoteexec=true, see
 # write_gn_args). Then

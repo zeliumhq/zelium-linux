@@ -13,6 +13,11 @@ name: Warm up the cache for a Helium release
 # GitHub-hosted runners, and publish attested manifests of what they compiled. The official build
 # (build-parts.yml) loads those manifests along with its own when its tree is of the same Helium.
 #
+# profile dev warms the cache for zelium's development build instead (flags.dev.gn in out/Dev, as
+# zelium's scripts/build makes it; docs/warm-up.md): prep makes that tree with every patch of the
+# pinned zelium, which has to be on this Helium already, and the shards publish to slots of their
+# own (linux-x86_64-dev...), which no official build loads.
+#
 # Who may do what: check has contents: read only; prep and a shard's compile job add
 # attestations: read, and its publish job (GitHub-hosted, no build code, main only) id-token and
 # attestations: write; cleanup actions: write. The shards take the tree that prep reported
@@ -32,6 +37,16 @@ on:
         required: false
         type: number
         default: 12
+      profile:
+        description: >-
+          official: the official build's configuration. dev: zelium's development build
+          (flags.dev.gn), once the zelium this repository pins is on this Helium
+        required: false
+        type: choice
+        options:
+          - official
+          - dev
+        default: official
 
 # Every job asks for its own.
 permissions:
@@ -41,10 +56,12 @@ defaults:
   run:
     shell: bash
 
-# One warm-up of a Helium at a time; a second one waits and then starts from what the first
-# published (each shard loads its slot's manifest).
+# One warm-up of a Helium and profile at a time; a second one waits and then starts from what the
+# first published (each shard loads its slot's manifest).
 concurrency:
-  group: warm-helium-cache-${{ inputs.helium-tag }}
+  group: >-
+    ${{ inputs.profile == 'dev' && format('warm-helium-cache-{0}-dev', inputs.helium-tag) ||
+    format('warm-helium-cache-{0}', inputs.helium-tag) }}
   cancel-in-progress: false
 
 env:
@@ -67,12 +84,14 @@ jobs:
       commit: ${{ steps.check.outputs.commit }}
       matrix: ${{ steps.check.outputs.matrix }}
       shards: ${{ steps.check.outputs.shards }}
+      profile: ${{ steps.check.outputs.profile }}
     steps:
       - name: Check the tag and the shards
         id: check
         env:
           TAG: ${{ inputs.helium-tag }}
           SHARDS: ${{ inputs.shards }}
+          PROFILE: ${{ inputs.profile }}
           GH_TOKEN: ${{ github.token }}
         run: |
           if [ "$GITHUB_REF" != refs/heads/main ]; then
@@ -83,9 +102,13 @@ jobs:
             echo "::error::'${TAG}' is not a Helium release tag (A.B.C.D)"
             exit 1
           fi
-          # linux-x86_64-official[_e<epoch>].helium-<tag>-<12 hex>.shard-NN (warm-helium-shard.yml)
+          if [ "$PROFILE" != official ] && [ "$PROFILE" != dev ]; then
+            echo "::error::profile must be official or dev, not '${PROFILE}'"
+            exit 1
+          fi
+          # linux-x86_64-<profile>[_e<epoch>].helium-<tag>-<12 hex>.shard-NN (warm-helium-shard.yml)
           # has to fit the proxy's 64 characters.
-          longest="linux-x86_64-official${EPOCH_SUFFIX}.helium-${TAG}-000000000000.shard-16"
+          longest="linux-x86_64-${PROFILE}${EPOCH_SUFFIX}.helium-${TAG}-000000000000.shard-16"
           if [ "${#longest}" -gt 64 ]; then
             echo "::error::'${TAG}' is too long for a warm-up slot (${longest} is over 64 characters)"
             exit 1
@@ -125,6 +148,7 @@ jobs:
             echo "tag=${TAG}"
             echo "commit=${sha}"
             echo "shards=${SHARDS}"
+            echo "profile=${PROFILE}"
             echo "matrix=$(seq -s, 1 "$SHARDS" | sed 's/.*/[&]/')"
           } >> "$GITHUB_OUTPUT"
           {
@@ -135,6 +159,9 @@ jobs:
             echo "| Release | imputnet/helium-linux ${TAG}, published ${published} (pre-release: ${prerelease}) |"
             echo "| Commit | \`${sha}\` |"
             echo "| Shards | ${SHARDS} |"
+            if [ "$PROFILE" = dev ]; then
+              echo "| Profile | dev: zelium's development build (\`flags.dev.gn\`, \`out/Dev\`) |"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
   prep:
@@ -165,6 +192,22 @@ jobs:
           COMMIT: ${{ needs.check.outputs.commit }}
         run: bash ./.github/scripts/warm-sources.sh "$TAG" "$COMMIT"
 
+      # The development build applies every patch of zelium strictly, as zelium's scripts/build
+      # does, so zelium has to be on this Helium: its helium-linux submodule at the release's
+      # commit. Before that the official warm-up is the one to run.
+      - name: Check that zelium is on Helium ${{ needs.check.outputs.tag }}
+        if: ${{ needs.check.outputs.profile == 'dev' }}
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+        run: |
+          pinned="$(git -C zelium rev-parse HEAD:helium-linux)"
+          if [ "$pinned" != "$COMMIT" ]; then
+            echo "::error::the zelium this repository pins has helium-linux at ${pinned}, not at" \
+              "${TAG} (${COMMIT}); run the dev warm-up once zelium is on ${TAG}"
+            exit 1
+          fi
+
       - name: Build the builder image
         uses: ./.github/actions/builder-image
         with:
@@ -192,6 +235,8 @@ jobs:
       - name: Prepare the tree
         env:
           _ci_step: prepare-warm
+          # Empty for the official build's warm-up, which prepares as it always has.
+          _warm_profile: ${{ needs.check.outputs.profile == 'dev' && 'dev' || '' }}
           _with_pgo: true
           _use_existing_image: true
           _runner_environment: ${{ runner.environment }}
@@ -207,6 +252,7 @@ jobs:
         env:
           TAG: ${{ needs.check.outputs.tag }}
           COMMIT: ${{ needs.check.outputs.commit }}
+          PROFILE: ${{ needs.check.outputs.profile }}
         run: |
           . ./scripts/release-env.sh
           read_release_env build/release.env
@@ -218,7 +264,7 @@ jobs:
             echo "version=${HELIUM_VERSION}"
             echo "key=${HELIUM_VERSION}-${HELIUM_LINUX_COMMIT:0:12}"
           } >> "$GITHUB_OUTPUT"
-          echo "| Warm-up key | \`${HELIUM_VERSION}-${HELIUM_LINUX_COMMIT:0:12}\` (slots \`linux-x86_64-official${EPOCH_SUFFIX}.helium-${HELIUM_VERSION}-${HELIUM_LINUX_COMMIT:0:12}.shard-N\`) |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Warm-up key | \`${HELIUM_VERSION}-${HELIUM_LINUX_COMMIT:0:12}\` (slots \`linux-x86_64-${PROFILE}${EPOCH_SUFFIX}.helium-${HELIUM_VERSION}-${HELIUM_LINUX_COMMIT:0:12}.shard-N\`) |" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Report what went into the tree
         if: always()
@@ -241,7 +287,10 @@ jobs:
           variant = read("warm-variant").strip() or "unknown"
           print("### What the warm-up compiles\n")
           print("| | |\n|---|---|")
-          print(f"| Variant | `{variant}` (full: zelium file by file; no-build-files: without its BUILD.gn changes; helium: Helium alone) |")
+          if variant == "dev":
+              print("| Variant | `dev` (zelium's development build: every patch, no domain substitution, `flags.dev.gn` in `out/Dev`) |")
+          else:
+              print(f"| Variant | `{variant}` (full: zelium file by file; no-build-files: without its BUILD.gn changes; helium: Helium alone) |")
           pgo = read("warm-pgo.txt").split()
           if pgo:
               print(f"| PGO profile | `{pgo[-1]}`, sha256 `{pgo[0]}` |")
@@ -306,6 +355,7 @@ jobs:
       shards: ${{ fromJSON(needs.check.outputs.shards) }}
       warm-key: ${{ needs.prep.outputs.key }}
       tree-sha256: ${{ needs.prep.outputs.tree-sha256 }}
+      profile: ${{ needs.check.outputs.profile }}
     secrets:
       ZELIUM_CACHE_ENDPOINT: ${{ secrets.ZELIUM_CACHE_ENDPOINT }}
       ZELIUM_CACHE_CA_CERT: ${{ secrets.ZELIUM_CACHE_CA_CERT }}

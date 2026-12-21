@@ -10,7 +10,9 @@
 #                     seconds when that is set)
 #   _ci_step=prepare-warm, build-warm
 #                     the cache warm-up (docs/warm-up.md): prepare_tree_warm, and compile_warm of
-#                     shard _warm_shard of _warm_shards; reports status=completed|timeout
+#                     shard _warm_shard of _warm_shards; reports status=completed|timeout. With
+#                     _warm_profile=dev, the development build's: prepare_tree_dev, and the
+#                     compiles of chrome in out/Dev
 #
 # _with_pgo=false builds without PGO (with it, a missing profile fails the prepare step);
 # _gha_final=true makes running out of time an error. _use_remoteexec=true prepares the tree for
@@ -154,8 +156,8 @@ relink() {
     done
 }
 
-# One siso run of the warm-up over the targets in the array _warm_chunk (see compile_warm);
-# returns 1 when the deadline passed.
+# One siso run of the warm-up over the targets in the array _warm_chunk, in _warm_out (see
+# compile_warm); returns 1 when the deadline passed.
 __warm_chunk() {
     local left=$((_warm_deadline - SECONDS)) rc started=$SECONDS
 
@@ -171,7 +173,7 @@ __warm_chunk() {
     set +x
     rc=0
     timeout -k 5m -s INT "${left}s" \
-        python3 third_party/depot_tools/autoninja.py -C out/Default "${_siso_flags[@]}" -k 0 \
+        python3 third_party/depot_tools/autoninja.py -C "$_warm_out" "${_siso_flags[@]}" -k 0 \
         "${_warm_chunk[@]}" || rc=$?
     set -x
     _warm_chunk=()
@@ -192,8 +194,22 @@ __warm_chunk() {
 # timeout_s seconds. A compile that fails doesn't stop the others (-k 0): a zelium patch that
 # went in without one it needs breaks some compiles, and every other one is still worth its cache
 # entry. The names go to siso in runs of at most 1 MB of arguments. Writes build/warm-shard.json.
+# With _warm_profile=dev it compiles the development build's tree (prepare_tree_dev): chrome's
+# compiles in out/Dev, the only target zelium's scripts/build builds.
 compile_warm() {
     local timeout_s="$1" shard="${_warm_shard:-}" shards="${_warm_shards:-}" target total
+    local roots=()
+
+    _warm_out=out/Default
+    case "${_warm_profile:-}" in
+        '') ;;
+        dev)
+            use_dev_out_dir
+            _warm_out="$_dev_out"
+            roots=(--root chrome)
+            ;;
+        *) echo "unknown _warm_profile '${_warm_profile}': dev, or none" >&2; return 1 ;;
+    esac
 
     _warm_deadline=$((SECONDS + timeout_s))
     if ! [[ "$shard" =~ ^[1-9][0-9]?$ && "$shards" =~ ^[1-9][0-9]?$ ]] || [ "$shard" -gt "$shards" ]; then
@@ -211,9 +227,9 @@ compile_warm() {
     export SISO_PATH="${_src_dir}/third_party/siso/cipd/siso"
     siso_cache_flags
 
-    # In out/Default, where the graph's paths start.
-    "$SISO_PATH" query graph -C out/Default \
-        | (cd out/Default && zelium_ci warm pick --platform linux \
+    # In the build directory, where the graph's paths start.
+    "$SISO_PATH" query graph -C "$_warm_out" \
+        | (cd "$_warm_out" && zelium_ci warm pick --platform linux "${roots[@]}" \
             --source-dir . "$shard" "$shards" "${_build_dir}/warm-targets.txt" \
             "${_build_dir}/warm-targets.json")
     total="$(wc -l < "${_build_dir}/warm-targets.txt")"
@@ -250,7 +266,11 @@ case "${_ci_step:-}" in
         prepare_tree "${_with_pgo:-true}"
         ;;
     prepare-warm)
-        prepare_tree_warm
+        case "${_warm_profile:-}" in
+            '') prepare_tree_warm ;;
+            dev) prepare_tree_dev ;;
+            *) echo "unknown _warm_profile '${_warm_profile}': dev, or none" >&2; exit 1 ;;
+        esac
         ;;
     build-warm)
         compile_warm "${_task_timeout:-18000}"

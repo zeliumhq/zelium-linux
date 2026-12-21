@@ -76,7 +76,7 @@ fi
 # forward relevant envs when set
 _extra_env=()
 for name in _ci_step _gha_final _task_timeout _with_pgo _runner_environment _use_remoteexec _reapi \
-            _reapi_address _warm_shard _warm_shards _relink_targets ARCH HELIUM_KEY \
+            _reapi_address _warm_shard _warm_shards _warm_profile _relink_targets ARCH HELIUM_KEY \
             ZELIUM_THINLTO_SLOT ZELIUM_THINLTO_MARK; do
     if [ -n "${!name:-}" ]; then
         _extra_env+=(-e "$name")
