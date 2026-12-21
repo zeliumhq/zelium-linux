@@ -5,3 +5,4 @@
 #
 # as builder-image.yml's summary gives it. Without that line, or when docker/build.Dockerfile
 # changed since, every job builds the image itself.
+sha256:186097f7faa232a49ef2b3699b5eb99bf6d62467fda806e014ccd422f9295932 cf2cb0bb534a6af3d061e00de72691fbf1a53f7ecb1b76023149fd440a3b4bd3
