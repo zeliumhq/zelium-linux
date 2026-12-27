@@ -8,7 +8,7 @@
 # Dependabot proposes new digests for both Dockerfiles together. There is no apt-get upgrade:
 # the base's packages are the pinned ones, and apt-get install brings in newer dependencies where
 # a package needs them.
-FROM debian:trixie-slim@sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 ARG UID=1000
 ARG GID=$UID
