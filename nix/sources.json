@@ -1,10 +1,10 @@
 {
-  "version": "0.23.4.1-z3",
+  "version": "0.23.4.1-z4",
   "date": "2026-12-31",
   "sources": {
     "x86_64-linux": {
-      "url": "https://github.com/zeliumhq/zelium-linux/releases/download/0.23.4.1-z3/zelium-0.23.4.1-z3-x86_64_linux.tar.xz",
-      "hash": "sha256-R2+bHbp4blWE2S8aPo1Y8UpcQD+7w9akpY9rvSrl5ZI="
+      "url": "https://github.com/zeliumhq/zelium-linux/releases/download/0.23.4.1-z4/zelium-0.23.4.1-z4-x86_64_linux.tar.xz",
+      "hash": "sha256-ds8oHAECnSBOpT46DeoHBijVaToqnEMOXUU2/+Pa5PE="
     }
   }
 }
